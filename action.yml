@@ -1,0 +1,46 @@
+name: skill-gate
+description: Static security scan for third-party AI agent skills
+author: Davyd Borisov
+branding:
+  icon: shield
+  color: red
+inputs:
+  path:
+    description: File, directory, or ZIP to scan
+    required: true
+  fail-on:
+    description: warn or block
+    required: false
+    default: block
+  sarif-file:
+    description: Path to write SARIF 2.1.0 output
+    required: false
+    default: skill-gate.sarif
+  upload-sarif:
+    description: Upload SARIF with github/codeql-action/upload-sarif
+    required: false
+    default: "false"
+  verify-pin:
+    description: Optional expected bundle SHA-256
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install skill-gate
+      shell: bash
+      run: python3 -m pip install "${GITHUB_ACTION_PATH}"
+    - name: Scan
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=(scan "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" --sarif)
+        if [[ -n "${{ inputs.verify-pin }}" ]]; then
+          args+=(--verify-pin "${{ inputs.verify-pin }}")
+        fi
+        skill-gate "${args[@]}" | tee "${{ inputs.sarif-file }}"
+    - name: Upload SARIF
+      if: ${{ inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}

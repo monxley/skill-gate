@@ -1,0 +1,19 @@
+# Least-privilege starter policy for monxley/wardgate.
+# Compatible with Wardgate policy version 1 (unknown fields are rejected).
+# Apply only after skill-gate scan returns PASS, or after a human accepts WARN.
+version: 1
+defaults:
+  action: deny
+  max_calls: 100
+  max_payload_bytes: 65536
+  rate_per_second: 5
+  burst: 10
+  redact_secrets_in_responses: true
+  tools_list: warn
+sandbox:
+  read_only: []
+  read_write: []
+  tcp_ports: []
+tools:
+  - name: "*"
+    action: deny
