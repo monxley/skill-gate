@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/monxley/skill-gate/integrations/wardgate/contract-schema.json",
+  "title": "skill-gate/v1 scan report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tool",
+    "version",
+    "target",
+    "bundle_sha256",
+    "verdict",
+    "exit_code",
+    "files_scanned",
+    "bytes_scanned",
+    "summary",
+    "findings"
+  ],
+  "properties": {
+    "schema": { "const": "skill-gate/v1" },
+    "tool": { "const": "skill-gate" },
+    "version": { "type": "string", "minLength": 1 },
+    "target": { "type": "string", "minLength": 1 },
+    "bundle_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "verdict": { "enum": ["PASS", "WARN", "BLOCK"] },
+    "exit_code": { "enum": [0, 2, 10, 20] },
+    "files_scanned": { "type": "integer", "minimum": 0 },
+    "bytes_scanned": { "type": "integer", "minimum": 0 },
+    "pin_verified": { "type": "boolean" },
+    "error": { "type": "string" },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["critical", "high", "medium", "low", "info"],
+      "properties": {
+        "critical": { "type": "integer", "minimum": 0 },
+        "high": { "type": "integer", "minimum": 0 },
+        "medium": { "type": "integer", "minimum": 0 },
+        "low": { "type": "integer", "minimum": 0 },
+        "info": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "severity",
+        "message",
+        "path",
+        "rationale",
+        "remediation"
+      ],
+      "properties": {
+        "rule_id": { "type": "string", "pattern": "^SG-[A-Z]+-[0-9]{3}$" },
+        "severity": { "enum": ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+        "message": { "type": "string", "minLength": 1 },
+        "path": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "snippet": { "type": "string", "maxLength": 140 },
+        "rationale": { "type": "string" },
+        "remediation": { "type": "string" }
+      }
+    }
+  }
+}
