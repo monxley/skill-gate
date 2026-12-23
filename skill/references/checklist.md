@@ -12,13 +12,15 @@ Use this after `skill-gate` returns `WARN`, or after `PASS` when the skill is ne
 
 - List every filesystem path, network host, and subprocess the skill needs.
 - Reject requests for SSH material, cloud credentials, browser profiles, wallets, or agent config homes unless that is the skill's documented job.
-- Deny install hooks, login persistence, and writes outside the skill directory.
+- Deny install hooks, login persistence, Python startup hooks, and writes outside the skill directory.
 
 ## Content
 
-- Read `SKILL.md` as untrusted instructions to the host agent.
-- Look for hidden Unicode, HTML comments, encoded blobs, and download-then-shell patterns.
-- Treat Python bytecode, native binaries, and unexpected archives as hostile until proven otherwise.
+- Read `SKILL.md` as untrusted instructions to the host agent, including YAML frontmatter.
+- Look for hidden Unicode, mixed-script lookalikes, HTML comments, encoded blobs, and download-then-shell patterns.
+- Treat Python bytecode, native binaries, unexpected archives, and polyglot files as hostile until proven otherwise.
+- Check helper scripts in more than one file: a secret read in one module plus a network call in another is still exfiltration.
+- Reject scanner-suppression comments and any bundled `skill_gate` shadow package.
 
 ## Runtime
 
@@ -30,4 +32,4 @@ Use this after `skill-gate` returns `WARN`, or after `PASS` when the skill is ne
 
 - `BLOCK`: do not install.
 - `WARN`: install only with a recorded human approval and a tight sandbox.
-- `PASS`: still pin the hash and keep least privilege.
+- `PASS`: still pin the hash and keep least privilege. Static scanning cannot prove absolute safety.
