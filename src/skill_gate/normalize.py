@@ -190,7 +190,11 @@ def fold_confusables(text: str) -> str:
     return text.translate(_CONFUSABLES)
 
 
-def mixed_script_tokens(text: str, *, prose: bool = False) -> list[str]:
+def mixed_script_tokens(text: str, *, prose: bool = False, regex_ranges: bool = False) -> list[str]:
+    if regex_ranges:
+        # Markdown may document bilingual regexes such as [a-zA-Zа-яА-Я].
+        # Only the two-letter junction of adjacent script ranges is ignored.
+        text = mask_regex_script_range_junctions(text)
     hits: list[str] = []
     for match in _TOKEN.finditer(text):
         token = match.group(0)
@@ -208,6 +212,23 @@ def mixed_script_tokens(text: str, *, prose: bool = False) -> list[str]:
         if folded in _HIGH_RISK_WORDS and folded != token.lower():
             hits.append(token)
     return hits
+
+
+def mask_regex_script_range_junctions(text: str) -> str:
+    """Blank Latin/Cyrillic/Greek junctions of adjacent ranges inside [...].
+
+    `[a-zA-Zа-я]` contains the mixed token `Zа` only because a Latin range ends
+    and a Cyrillic range begins. `[Zа]`, `[a-zоs]`, and `pаypal` inside a class
+    are left unchanged so SG-UNI-003 still sees them.
+    """
+    if "[" not in text:
+        return text
+    chars = list(text)
+    for open_at, close_at in _regex_char_class_spans(text):
+        for index in _script_range_junction_indexes(text, open_at + 1, close_at):
+            chars[index] = " "
+            chars[index + 1] = " "
+    return "".join(chars)
 
 
 def confusable_spoofs_latin(token: str) -> bool:
@@ -280,6 +301,98 @@ def decode_candidates(text: str, *, depth: int = 0) -> list[tuple[str, bytes]]:
         if len(nested) >= MAX_DECODE_CANDIDATES:
             break
     return nested[:MAX_DECODE_CANDIDATES]
+
+
+def _regex_char_class_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != "[" or _is_escaped(text, index):
+            index += 1
+            continue
+        close_at = _regex_char_class_end(text, index)
+        if close_at is None:
+            index += 1
+            continue
+        spans.append((index, close_at))
+        index = close_at + 1
+    return spans
+
+
+def _regex_char_class_end(text: str, open_at: int) -> int | None:
+    index = open_at + 1
+    length = len(text)
+    if index < length and text[index] == "^":
+        index += 1
+    if index < length and text[index] == "]":
+        index += 1
+    while index < length:
+        if text[index] == "]" and not _is_escaped(text, index):
+            return index
+        index += 1
+    return None
+
+
+def _script_range_junction_indexes(text: str, start: int, end: int) -> list[int]:
+    ranges = _letter_ranges_in_class(text, start, end)
+    junctions: list[int] = []
+    for left, right in zip(ranges, ranges[1:], strict=False):
+        left_end = left[1]
+        right_start = right[0]
+        if right_start != left_end + 1:
+            continue
+        left_scripts = _scripts(text[left_end])
+        right_scripts = _scripts(text[right_start])
+        if _latin_cyrillic_or_greek_junction(left_scripts, right_scripts):
+            junctions.append(left_end)
+    return junctions
+
+
+def _letter_ranges_in_class(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    index = start
+    if index < end and text[index] == "^":
+        index += 1
+    if index < end and text[index] == "]":
+        index += 1
+    while index + 2 < end:
+        hyphen = index + 1
+        range_end = index + 2
+        if (
+            _is_range_letter(text[index])
+            and text[hyphen] == "-"
+            and not _is_escaped(text, hyphen)
+            and hyphen != start
+            and hyphen != end - 1
+            and _is_range_letter(text[range_end])
+        ):
+            ranges.append((index, range_end))
+            index = range_end + 1
+            continue
+        if text[index] == "\\" and index + 1 < end:
+            index += 2
+            continue
+        index += 1
+    return ranges
+
+
+def _latin_cyrillic_or_greek_junction(left: set[str], right: set[str]) -> bool:
+    pair = left | right
+    return "LATIN" in pair and bool({"CYRILLIC", "GREEK"} & pair) and left != right
+
+
+def _is_range_letter(char: str) -> bool:
+    return bool(_scripts(char))
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    slashes = 0
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        slashes += 1
+        cursor -= 1
+    return slashes % 2 == 1
 
 
 def _scripts(token: str) -> set[str]:

@@ -993,7 +993,9 @@ def _mixed_script_hits(text: str, *, markdownish: bool, executable: bool) -> lis
     if not markdownish or executable:
         return mixed_script_tokens(text)
     high_risk, prose = _split_markdown_risk_views(text)
-    return mixed_script_tokens(high_risk) + mixed_script_tokens(prose, prose=True)
+    return mixed_script_tokens(high_risk, regex_ranges=True) + mixed_script_tokens(
+        prose, prose=True, regex_ranges=True
+    )
 
 
 def _markdown_high_risk_mask(text: str) -> list[bool]:

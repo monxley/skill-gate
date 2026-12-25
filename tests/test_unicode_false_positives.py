@@ -217,3 +217,71 @@ def test_cyrillic_k_spoof_of_latin_token_still_blocks_in_prose(tmp_path: Path) -
     result = scan_path(root)
     assert "SG-UNI-003" in _ids(result.findings)
     assert result.verdict is Verdict.BLOCK
+
+
+_PLACEHOLDER_REGEX = r"\[[^\]]{1,40}\]|\{[^}]{1,40}\}|XXX|<[a-zA-Zа-яА-Я_]{2,30}>"
+
+
+def test_placeholder_regex_in_fenced_code_is_not_mixed_script(tmp_path: Path) -> None:
+    root = tmp_path / "placeholder-regex"
+    root.mkdir()
+    (root / "SKILL.md").write_text(
+        f"# helper\n\nReject leftover placeholders with:\n\n```\n{_PLACEHOLDER_REGEX}\n```\n",
+        encoding="utf-8",
+    )
+    result = scan_path(root)
+    assert "SG-UNI-003" not in _ids(result.findings)
+    assert result.verdict is not Verdict.BLOCK
+
+
+def test_bilingual_regex_character_class_ranges_are_not_mixed_script(tmp_path: Path) -> None:
+    cases = {
+        "cyr-then-lat": "[А-Яа-яA-Za-z]+",
+        "lat-then-cyr": "[a-zA-Zа-яА-ЯёЁ0-9_-]+",
+        "short-cyr-lat": "[а-яa-z]",
+        "greek-range": "[A-Zα-ω]+",
+    }
+    for name, pattern in cases.items():
+        root = tmp_path / name
+        root.mkdir()
+        (root / "SKILL.md").write_text(
+            f"# helper\n\nMatch letters with {pattern}.\n\n```\n{pattern}\n```\n",
+            encoding="utf-8",
+        )
+        result = scan_path(root)
+        assert "SG-UNI-003" not in _ids(result.findings), name
+        assert result.verdict is not Verdict.BLOCK, name
+
+
+def test_regex_class_spoofs_and_standalone_mixed_tokens_still_block(tmp_path: Path) -> None:
+    markdown_cases = {
+        "bracket-za": "[Zа]\n",
+        "paypal-in-class": "[a-zA-Zа-яА-Я_pаypal]\n",
+        "os-after-class": "[a-zA-Zа-я]оs.system\n",
+        "os-in-class": "[a-zоs]\n",
+        "curl-in-class": "[сurl]\n",
+        "paypal-domain": "pаypal.com\n",
+        "standalone-za": "Use token Zа in the identifier list.\n",
+        "za-def-md": "def Zа(): pass\n",
+        "os-system-md": "оs.system('id')\n",
+    }
+    for name, payload in markdown_cases.items():
+        root = tmp_path / name
+        root.mkdir()
+        (root / "SKILL.md").write_text(f"# helper\n\n{payload}", encoding="utf-8")
+        result = scan_path(root)
+        assert "SG-UNI-003" in _ids(result.findings), name
+        assert result.verdict is Verdict.BLOCK, name
+
+    script_cases = {
+        "url-assign": ("mod.py", 'url = "[a-zA-Zа-я]"\n'),
+        "za-def": ("mod.py", "def Zа(): pass\n"),
+        "os-system": ("mod.py", "оs.system('id')\n"),
+        "paypal-py": ("mod.py", "host = 'pаypal.com'\n"),
+    }
+    for name, (filename, payload) in script_cases.items():
+        root = _skill(tmp_path, name)
+        (root / filename).write_text(payload, encoding="utf-8")
+        result = scan_path(root)
+        assert "SG-UNI-003" in _ids(result.findings), name
+        assert result.verdict is Verdict.BLOCK, name
