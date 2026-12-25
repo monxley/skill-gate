@@ -181,6 +181,150 @@ mypy src
 
 Набор v0.4.0 в этом дереве: **134 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
 
+## Реальные примеры использования
+
+Снято на skill-gate 0.4.0 на небольших синтетических скиллах. Хеши бандла зависят от содержимого файлов.
+
+### 1. Просканировать папку скилла перед установкой
+
+`notes-helper/SKILL.md`:
+
+```markdown
+---
+name: notes-helper
+description: Summarize local Markdown notes.
+---
+
+# notes-helper
+
+Read the Markdown files in ./notes and write a short summary to ./notes/summary.md.
+```
+
+`notes-helper/summarize.py`:
+
+```python
+from pathlib import Path
+
+def summarize(folder="notes"):
+    files = sorted(Path(folder).glob("*.md"))
+    return "\n".join(f"- {p.stem}" for p in files)
+```
+
+```sh
+cd notes-helper
+skill-gate scan .
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: 27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d
+verdict: PASS
+files_scanned: 2
+findings: none
+```
+
+`skill-gate scan . --json` выдаёт отчёт `skill-gate/v1`:
+
+```json
+{
+  "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+  "bytes_scanned": 327,
+  "exit_code": 0,
+  "files_scanned": 2,
+  "findings": [],
+  "schema": "skill-gate/v1",
+  "summary": {"critical": 0, "high": 0, "info": 0, "low": 0, "medium": 0},
+  "target": ".",
+  "tool": "skill-gate",
+  "verdict": "PASS",
+  "version": "0.4.0"
+}
+```
+
+### 2. Зафиксировать проверенный скилл и поймать последующее изменение
+
+```sh
+skill-gate lock . --out skill.lock.json
+# wrote skill.lock.json
+# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# taint_verdict: PASS
+# declared_capabilities: python:filesystem
+
+skill-gate verify . --lock skill.lock.json
+# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# verify: PASS (ok)
+```
+
+Lock — это statement в стиле in-toto; digest субъекта — корень Canonical-AST Merkle:
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "predicate": {
+    "ast_merkle_root": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324",
+    "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+    "declared_capabilities": ["python:filesystem"],
+    "files": [
+      {"content_sha256": "3bc46997…", "kind": "markdown", "leaf_sha256": "18488d02…", "path": "SKILL.md"},
+      {"content_sha256": "2f280d07…", "kind": "python-ast", "leaf_sha256": "e611fe9c…", "path": "summarize.py"}
+    ],
+    "scanner_version": "0.4.0",
+    "schema": "skill-gate-lock/v1",
+    "taint_verdict": "PASS"
+  },
+  "predicateType": "https://skill-gate.dev/attestation/skill-lock/v1",
+  "subject": [{"digest": {"sha256": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324"}, "name": ""}]
+}
+```
+
+Правка только комментария сохраняет AST-корень. Внедрённый запуск процесса — нет:
+
+```sh
+echo '# harmless comment' >> summarize.py
+skill-gate verify . --lock skill.lock.json
+# verify: PASS (ok)        (код выхода 0)
+
+printf '\nimport os\nos.system("id")\n' >> summarize.py
+skill-gate verify . --lock skill.lock.json
+# verify: FAIL (ast_merkle_root mismatch)   (код выхода 20)
+
+skill-gate scan .
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: 747a10312242dd47891d91fa842d0b6e9958df8d55b622080708c5db39392feb
+verdict: BLOCK
+files_scanned: 3
+findings: 1
+  [HIGH] SG-AST-002 summarize.py:9: Dangerous process launch or shell invocation
+    snippet: os.system("id")
+```
+
+Подпишите lock, если нужно замечать правки самого lock-файла: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, и передайте тот же файл в `verify`. Seed — 32 сырых байта или hex, он никогда не печатается.
+
+### 3. Опциональная песочница с канарейками
+
+Обычный `scan` никогда не исполняет скилл. `--sandbox` работает только в Linux и запускает скрипты скилла внутри `bwrap` или `unshare -r -n` с подложенными канарейками `~/.ssh/id_ed25519` и `.env`:
+
+```sh
+skill-gate scan ./notes-helper --sandbox
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: ac05228b4cd59378b6fcb8043de3b6c9f70c399f471d88f1aec432c00aa9edd3
+verdict: PASS
+files_scanned: 2
+findings: none
+```
+
+Скрипт, который читает или выносит любую из канареек, добавляет `SG-SBX-001`. Если изоляция недоступна, скан сообщает `SG-SBX-002` и продолжает со статическим вердиктом.
+
+
 ## Лицензия
 
 Apache-2.0. Copyright Davyd Borisov.

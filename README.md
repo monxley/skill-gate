@@ -181,6 +181,150 @@ mypy src
 
 The v0.4.0 suite on this tree is **134 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
 
+## Real-World Usage Examples
+
+Captured with skill-gate 0.4.0 on small synthetic skills. Bundle hashes depend on file contents.
+
+### 1. Scan a skill folder before installing it
+
+`notes-helper/SKILL.md`:
+
+```markdown
+---
+name: notes-helper
+description: Summarize local Markdown notes.
+---
+
+# notes-helper
+
+Read the Markdown files in ./notes and write a short summary to ./notes/summary.md.
+```
+
+`notes-helper/summarize.py`:
+
+```python
+from pathlib import Path
+
+def summarize(folder="notes"):
+    files = sorted(Path(folder).glob("*.md"))
+    return "\n".join(f"- {p.stem}" for p in files)
+```
+
+```sh
+cd notes-helper
+skill-gate scan .
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: 27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d
+verdict: PASS
+files_scanned: 2
+findings: none
+```
+
+`skill-gate scan . --json` emits the `skill-gate/v1` report:
+
+```json
+{
+  "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+  "bytes_scanned": 327,
+  "exit_code": 0,
+  "files_scanned": 2,
+  "findings": [],
+  "schema": "skill-gate/v1",
+  "summary": {"critical": 0, "high": 0, "info": 0, "low": 0, "medium": 0},
+  "target": ".",
+  "tool": "skill-gate",
+  "verdict": "PASS",
+  "version": "0.4.0"
+}
+```
+
+### 2. Pin the reviewed skill and catch a later change
+
+```sh
+skill-gate lock . --out skill.lock.json
+# wrote skill.lock.json
+# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# taint_verdict: PASS
+# declared_capabilities: python:filesystem
+
+skill-gate verify . --lock skill.lock.json
+# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# verify: PASS (ok)
+```
+
+The lock is an in-toto-style statement; the subject digest is the Canonical-AST Merkle root:
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "predicate": {
+    "ast_merkle_root": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324",
+    "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+    "declared_capabilities": ["python:filesystem"],
+    "files": [
+      {"content_sha256": "3bc46997…", "kind": "markdown", "leaf_sha256": "18488d02…", "path": "SKILL.md"},
+      {"content_sha256": "2f280d07…", "kind": "python-ast", "leaf_sha256": "e611fe9c…", "path": "summarize.py"}
+    ],
+    "scanner_version": "0.4.0",
+    "schema": "skill-gate-lock/v1",
+    "taint_verdict": "PASS"
+  },
+  "predicateType": "https://skill-gate.dev/attestation/skill-lock/v1",
+  "subject": [{"digest": {"sha256": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324"}, "name": ""}]
+}
+```
+
+A comment-only edit keeps the AST root. An injected process launch does not:
+
+```sh
+echo '# harmless comment' >> summarize.py
+skill-gate verify . --lock skill.lock.json
+# verify: PASS (ok)        (exit 0)
+
+printf '\nimport os\nos.system("id")\n' >> summarize.py
+skill-gate verify . --lock skill.lock.json
+# verify: FAIL (ast_merkle_root mismatch)   (exit 20)
+
+skill-gate scan .
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: 747a10312242dd47891d91fa842d0b6e9958df8d55b622080708c5db39392feb
+verdict: BLOCK
+files_scanned: 3
+findings: 1
+  [HIGH] SG-AST-002 summarize.py:9: Dangerous process launch or shell invocation
+    snippet: os.system("id")
+```
+
+Sign the lock when you need to detect edits to the lock itself: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, and pass the same file to `verify`. The seed is 32 raw bytes or hex and is never printed.
+
+### 3. Opt-in canary sandbox
+
+Default `scan` never executes the skill. `--sandbox` is Linux-only and runs the skill's scripts inside `bwrap` or `unshare -r -n` with planted `~/.ssh/id_ed25519` and `.env` canaries:
+
+```sh
+skill-gate scan ./notes-helper --sandbox
+```
+
+```text
+skill-gate 0.4.0
+target: .
+bundle_sha256: ac05228b4cd59378b6fcb8043de3b6c9f70c399f471d88f1aec432c00aa9edd3
+verdict: PASS
+files_scanned: 2
+findings: none
+```
+
+A script that reads or leaks either canary adds `SG-SBX-001`. If isolation is unavailable, the scan reports `SG-SBX-002` and continues with the static verdict.
+
+
 ## License
 
 Apache-2.0. Copyright Davyd Borisov.
