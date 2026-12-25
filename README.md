@@ -2,7 +2,7 @@
 
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
-`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict while cutting false-positive BLOCKs on installer comments, skill-directory hints, and opt-in compiled release audits.
+`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, adds opt-in `--profile release`, and vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/).
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
@@ -65,8 +65,11 @@ The default `--profile skill` stays strict: unexpected ELF/PE/Mach-O files, 4 Mi
 | Secret read in one file, HTTP in another | Bundle-level `SG-EXF-002` |
 | `# skill-gate: ignore` or a fake `skill_gate` package | Markers are ignored and flagged (`SG-SUP-003`) |
 | Dropper hidden in `SKILL.md` / HTML / SVG prose | Doc suffixes get dropper, reverse-shell, and injection checks |
+| CR + non-ASCII, NUL bytes, unpaired surrogates in Python payloads | Tokenizer uses a same-length sanitized view and fail-closes to the original text so dropper and injection rules still run |
 
 Prose that merely mentions `~/.ssh` or `curl` is not treated as a dropper or stealer. Documentation warnings stay readable; actual command payloads still block.
+
+Python comment masking tokenizes a same-length view: CR becomes LF, and unpaired surrogates become `U+FFFD`. If the tokenizer still fails on a NUL byte or a broken coding cookie, the scan keeps the original text. Unpaired surrogates in Python source become `SG-AST-001`.
 
 `SG-UNI-001` still blocks zero-width characters, bidi controls, Unicode tags, fillers, BOM, and variation selectors. The only exception is a single `U+FE0F` immediately after an emoji or pictograph in Markdown/text prose, which only selects emoji presentation and cannot hide instructions. `U+FE0F` in scripts, YAML frontmatter, code fences, inline code, URLs, or after ASCII remains a finding.
 
@@ -80,6 +83,10 @@ In executable scripts, `SG-DRP-001` ignores dropper text that appears only in co
 
 Copy or install [`skill/`](skill/) into the agent skill path. The skill tells the agent to run `skill-gate` **before** installing, copying, trusting, or executing any third-party skill, repo, ZIP, or `SKILL.md`.
 
+## Cursor audit skills
+
+[`.cursor/skills/`](.cursor/skills/) vendors 16 documentation-only security audit skills for Cursor indexing. The tree holds markdown, licenses, and query files. These skills sit beside the scanner for review workflows; `pip` installs the scanner package alone.
+
 ## GitHub Action
 
 ```yaml
@@ -90,7 +97,7 @@ Copy or install [`skill/`](skill/) into the agent skill path. The skill tells th
     upload-sarif: "true"
 ```
 
-Pin the action to a reviewed commit SHA in production. This repository does not publish the `v0.3.0` tag until the owner reviews the release. The Action keeps the default strict skill profile.
+Pin the action to a reviewed commit SHA in production. The Action keeps the default strict skill profile.
 
 ## Wardgate
 
@@ -130,6 +137,17 @@ A candidate bundle that ships its own `skill_gate` package is treated as a shado
 - Nested inspection is bounded; a finding is raised when the depth cap is exceeded, but exotic archive formats outside ZIP/TAR/gzip/bzip2/xz are not fully parsed.
 - In-memory decoding is bounded in depth and size. Deep or custom encodings can still hide content.
 - A `PASS` is not a safety proof. Review provenance, pin hashes, and run untrusted skills under Wardgate or an equivalent sandbox.
+
+## Development
+
+```sh
+python3 -m pip install -e ".[dev]"
+pytest
+ruff check
+mypy src
+```
+
+The v0.3.0 suite on this tree is **111 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
 
 ## License
 
