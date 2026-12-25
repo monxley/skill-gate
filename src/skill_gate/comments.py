@@ -44,12 +44,14 @@ def _comment_style(rel: str, text: str) -> str | None:
 def _mask_python_comments(text: str) -> str:
     # Tokenize a 1:1 sanitized view so CPython 3.12/3.13 cannot abort the scan
     # on lone CR + non-ASCII (UnicodeDecodeError) or unpaired surrogates.
+    # Null bytes raise TokenError on some patch levels and SystemError on others
+    # (CPython gh-140576) when the NUL follows a dedent.
     source = _tokenizer_source(text)
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError, UnicodeError):
+    except (tokenize.TokenError, IndentationError, SyntaxError, UnicodeError, SystemError):
         # Fail closed: keep the original text so droppers cannot hide behind a
-        # tokenizer crash or a broken coding cookie.
+        # tokenizer crash, a broken coding cookie, or a NUL-byte payload.
         return text
     chars = list(text)
     line_starts = _line_starts(source)
