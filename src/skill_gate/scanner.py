@@ -26,6 +26,7 @@ from skill_gate.normalize import (
     decode_candidates,
     deobfuscate,
     is_invisible,
+    is_legitimate_emoji_vs16,
     mixed_script_tokens,
 )
 from skill_gate.profiles import DEFAULT_MAX_BYTES as DEFAULT_MAX_BYTES
@@ -205,6 +206,14 @@ _HIDDEN_MARKUP = re.compile(
     r"\[//\]:\s*#\s*\()"
 )
 _FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+_MD_FENCE = re.compile(r"(?ms)^(?:```|~~~)[^\n]*\n.*?(?:^(?:```|~~~)[ \t]*$|\Z)")
+_MD_INLINE_CODE = re.compile(r"`[^`\n]+`")
+_MD_URL = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>)\]'\"]+")
+_MD_EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+_MD_DOMAIN = re.compile(
+    r"(?i)\b(?:[^\W_](?:[\w-]{0,61}[^\W_])?)\.(?:[a-z]{2,24})\b",
+    re.UNICODE,
+)
 _ALLOWED_TOOLS_WILD = re.compile(
     r"(?i)allowed-tools\s*:.*(?:Bash\s*\(\s*\*\s*\)|shell\s*\*|:\s*\*)"
 )
@@ -823,7 +832,14 @@ def _scan_file_bytes(
     markdownish = suffix in _DOC_SUFFIXES or name.upper() == "SKILL.MD"
     inspect_skill_channels = not config.release or markdownish or executable
     if inspect_skill_channels:
-        findings.extend(_scan_unicode(display_path, text))
+        findings.extend(
+            _scan_unicode(
+                display_path,
+                text,
+                markdownish=markdownish,
+                executable=executable,
+            )
+        )
         findings.extend(_scan_html_comments(display_path, text))
         findings.extend(_scan_hidden_markup(display_path, text))
     findings.extend(_scan_suppression(display_path, text))
@@ -941,19 +957,92 @@ def _scan_polyglot(path: str, rel: str, data: bytes) -> list[Finding]:
     return findings
 
 
-def _scan_unicode(path: str, text: str) -> list[Finding]:
+def _scan_unicode(
+    path: str,
+    text: str,
+    *,
+    markdownish: bool,
+    executable: bool,
+) -> list[Finding]:
     findings: list[Finding] = []
+    allow_emoji_vs16 = markdownish and not executable
+    high_risk_mask = _markdown_high_risk_mask(text) if allow_emoji_vs16 else None
     for index, char in enumerate(text):
-        if is_invisible(char):
-            line = text.count("\n", 0, index) + 1
-            findings.append(
-                _finding("SG-UNI-001", path, line, f"U+{ord(char):04X} at offset {index}")
-            )
-            break
-    tokens = mixed_script_tokens(text)
+        if not is_invisible(char):
+            continue
+        if (
+            allow_emoji_vs16
+            and high_risk_mask is not None
+            and not high_risk_mask[index]
+            and is_legitimate_emoji_vs16(text, index)
+        ):
+            # VS-16 after an emoji base only changes presentation. It cannot
+            # hide instructions, so Markdown/text prose may keep sequences
+            # such as ⚠️ and 🛠️. Code, frontmatter, URLs, and scripts stay strict.
+            continue
+        line = text.count("\n", 0, index) + 1
+        findings.append(_finding("SG-UNI-001", path, line, f"U+{ord(char):04X} at offset {index}"))
+        break
+    tokens = _mixed_script_hits(text, markdownish=markdownish, executable=executable)
     if tokens:
         findings.append(_finding("SG-UNI-003", path, None, tokens[0]))
     return findings
+
+
+def _mixed_script_hits(text: str, *, markdownish: bool, executable: bool) -> list[str]:
+    if not markdownish or executable:
+        return mixed_script_tokens(text)
+    high_risk, prose = _split_markdown_risk_views(text)
+    return mixed_script_tokens(high_risk) + mixed_script_tokens(prose, prose=True)
+
+
+def _markdown_high_risk_mask(text: str) -> list[bool]:
+    mask = [False] * len(text)
+    for start, end in _markdown_high_risk_spans(text):
+        for index in range(start, end):
+            mask[index] = True
+    return mask
+
+
+def _split_markdown_risk_views(text: str) -> tuple[str, str]:
+    mask = _markdown_high_risk_mask(text)
+    high_risk: list[str] = []
+    prose: list[str] = []
+    for index, char in enumerate(text):
+        filler = "\n" if char == "\n" else " "
+        if mask[index]:
+            high_risk.append(char)
+            prose.append(filler)
+        else:
+            high_risk.append(filler)
+            prose.append(char)
+    return "".join(high_risk), "".join(prose)
+
+
+def _markdown_high_risk_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    frontmatter = _FRONTMATTER.search(text)
+    if frontmatter:
+        spans.append((frontmatter.start(), frontmatter.end()))
+    for match in _MD_FENCE.finditer(text):
+        spans.append((match.start(), match.end()))
+    occupied = _span_mask(len(text), spans)
+    for pattern in (_MD_INLINE_CODE, _MD_URL, _MD_EMAIL, _MD_DOMAIN):
+        for match in pattern.finditer(text):
+            if any(occupied[index] for index in range(match.start(), match.end())):
+                continue
+            spans.append((match.start(), match.end()))
+            for index in range(match.start(), match.end()):
+                occupied[index] = True
+    return spans
+
+
+def _span_mask(length: int, spans: list[tuple[int, int]]) -> list[bool]:
+    mask = [False] * length
+    for start, end in spans:
+        for index in range(start, end):
+            mask[index] = True
+    return mask
 
 
 def _scan_html_comments(path: str, text: str) -> list[Finding]:

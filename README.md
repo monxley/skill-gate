@@ -57,7 +57,7 @@ The default `--profile skill` stays strict: unexpected ELF/PE/Mach-O files, 4 Mi
 | Encrypted ZIP members, case-colliding names, ZIP symlinks | Findings `SG-ZIP-003`, `SG-ZIP-004`, `SG-SYM-001` instead of abort/skip |
 | Spoofed uncompressed size / zip bombs | Chunked stream reads that ignore claimed `file_size` |
 | Image/text polyglots, shebang `.txt`, trailing ZIP | `SG-POL-001` plus continued content scan |
-| Zero-width, tags, variation selectors, `сurl` / `іgnore` | Expanded `SG-UNI-001` and mixed-script `SG-UNI-003` |
+| Zero-width, tags, variation selectors, `сurl` / `іgnore` | Expanded `SG-UNI-001` and mixed-script `SG-UNI-003`. Markdown prose may keep emoji+VS-16 (`⚠️`) and mixed tokens whose confusable skeleton is still mixed (`ЮKassa`, `КвN`). Stray VS-16, bidi, tags, and Latin-spoofing homoglyphs still block. |
 | `c'u'rl`, `\\\n` continuations, `$'\x63url'` | Dual-pass scan of raw and de-obfuscated text |
 | Base64 / hex / `%xx` / `\uXXXX` payloads | Bounded in-memory decode (depth 2) and re-scan (`SG-OBF-004`) |
 | UTF-16 / UTF-32 `SKILL.md` | BOM and null-interleaved decoding before text rules |
@@ -67,6 +67,10 @@ The default `--profile skill` stays strict: unexpected ELF/PE/Mach-O files, 4 Mi
 | Dropper hidden in `SKILL.md` / HTML / SVG prose | Doc suffixes get dropper, reverse-shell, and injection checks |
 
 Prose that merely mentions `~/.ssh` or `curl` is not treated as a dropper or stealer. Documentation warnings stay readable; actual command payloads still block.
+
+`SG-UNI-001` still blocks zero-width characters, bidi controls, Unicode tags, fillers, BOM, and variation selectors. The only exception is a single `U+FE0F` immediately after an emoji or pictograph in Markdown/text prose, which only selects emoji presentation and cannot hide instructions. `U+FE0F` in scripts, YAML frontmatter, code fences, inline code, URLs, or after ASCII remains a finding.
+
+`SG-UNI-003` still blocks every mixed-script token in scripts, code fences, inline code, URLs, domains, emails, and YAML frontmatter. In Markdown prose it blocks a mixed token only when confusable folding yields a Latin lookalike such as `pаypal`, `сurl`, `оs`, or `Кassa`. Distinct compounds such as `ЮKassa` stay allowed because `Ю` is not a Latin lookalike. `КвN` stays allowed because folding produces `KвN`, which is still mixed and cannot impersonate an ASCII identifier.
 
 In executable scripts, `SG-DRP-001` ignores dropper text that appears only in comments. A real `curl … | sh` still blocks when it is executed, including inside strings, `eval`, command substitutions, or on a line that also has a trailing comment. Prompt-injection and suppression-marker checks still inspect comments.
 

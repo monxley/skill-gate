@@ -40,6 +40,9 @@ _CONFUSABLES = str.maketrans(
         "ј": "j",
         "ѕ": "s",
         "ԁ": "d",
+        "һ": "h",
+        "ԛ": "q",
+        "ԝ": "w",
         "ɡ": "g",
         "Α": "A",
         "Β": "B",
@@ -71,6 +74,9 @@ _CONFUSABLES = str.maketrans(
         "С": "C",
         "Т": "T",
         "Х": "X",
+        "Һ": "H",
+        "Ԛ": "Q",
+        "Ԝ": "W",
     }
 )
 
@@ -86,7 +92,43 @@ _HIGH_RISK_WORDS = {
     "powershell",
 }
 
-_TOKEN = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
+# Two-letter tokens catch mixed-script spoofs such as Cyrillic 'оs' for os.system.
+_TOKEN = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+_VS16 = "\ufe0f"
+# Conservative emoji/pictograph bases that may legally take emoji-presentation VS-16.
+# ASCII letters, digits, and whitespace are intentionally excluded.
+_EMOJI_VS16_BASE_RANGES = (
+    (0x00A9, 0x00A9),
+    (0x00AE, 0x00AE),
+    (0x203C, 0x203C),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2194, 0x2199),
+    (0x21A9, 0x21AA),
+    (0x231A, 0x231B),
+    (0x2328, 0x2328),
+    (0x23CF, 0x23CF),
+    (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA),
+    (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0),
+    (0x25FB, 0x25FE),
+    (0x2600, 0x26FF),
+    (0x2700, 0x27BF),
+    (0x2934, 0x2935),
+    (0x2B05, 0x2B07),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x3030, 0x3030),
+    (0x303D, 0x303D),
+    (0x3297, 0x3297),
+    (0x3299, 0x3299),
+    (0x1F000, 0x1FAFF),
+)
 _LINE_CONT = re.compile(r"\\\r?\n")
 _CMD_CARET = re.compile(r"\^(.)")
 _PS_BACKTICK = re.compile(r"`(.)")
@@ -114,6 +156,32 @@ def is_invisible(char: str) -> bool:
     )
 
 
+def is_variation_selector(char: str) -> bool:
+    code = ord(char)
+    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+
+
+def is_emoji_vs16_base(char: str) -> bool:
+    code = ord(char)
+    return any(start <= code <= end for start, end in _EMOJI_VS16_BASE_RANGES)
+
+
+def is_legitimate_emoji_vs16(text: str, index: int) -> bool:
+    """True only for a single VS-16 immediately after an emoji/pictograph base.
+
+    Variation selectors can smuggle payloads when they follow ASCII, repeat, or
+    sit next to other invisible characters. Those cases stay blocked.
+    """
+    if index <= 0 or index >= len(text) or text[index] != _VS16:
+        return False
+    previous = text[index - 1]
+    if is_invisible(previous) or is_variation_selector(previous):
+        return False
+    if not is_emoji_vs16_base(previous):
+        return False
+    return not (index + 1 < len(text) and is_variation_selector(text[index + 1]))
+
+
 def strip_invisible(text: str) -> str:
     return "".join(char for char in text if not is_invisible(char))
 
@@ -122,18 +190,38 @@ def fold_confusables(text: str) -> str:
     return text.translate(_CONFUSABLES)
 
 
-def mixed_script_tokens(text: str) -> list[str]:
+def mixed_script_tokens(text: str, *, prose: bool = False) -> list[str]:
     hits: list[str] = []
     for match in _TOKEN.finditer(text):
         token = match.group(0)
         scripts = _scripts(token)
         if "LATIN" in scripts and ({"CYRILLIC", "GREEK"} & scripts):
+            if prose and "GREEK" not in scripts and not confusable_spoofs_latin(token):
+                # Markdown prose may mix plainly distinct Cyrillic with Latin
+                # brand or abbreviation tokens such as ЮKassa or КвN. Those
+                # tokens stay mixed after confusable folding, so they cannot
+                # impersonate an ASCII identifier, command, or domain.
+                continue
             hits.append(token)
             continue
         folded = fold_confusables(token).lower()
         if folded in _HIGH_RISK_WORDS and folded != token.lower():
             hits.append(token)
     return hits
+
+
+def confusable_spoofs_latin(token: str) -> bool:
+    """True when confusable folding turns a mixed token into a Latin lookalike.
+
+    Examples that spoof: pаypal -> paypal, сurl -> curl, оs -> os, Кassa -> Kassa.
+    Examples that do not: ЮKassa stays ЮKassa (Ю is not a Latin lookalike);
+    КвN folds to KвN and remains mixed because в is not a Latin lookalike.
+    """
+    folded = fold_confusables(token)
+    if folded == token:
+        return False
+    folded_scripts = _scripts(folded)
+    return "LATIN" in folded_scripts and not ({"CYRILLIC", "GREEK"} & folded_scripts)
 
 
 def deobfuscate(text: str) -> str:
