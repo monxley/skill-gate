@@ -4,7 +4,7 @@
 
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
-`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, adds opt-in `--profile release`, and vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/). Version 0.4.0 adds Canonical-AST Merkle pinning with signed `skill.lock.json` attestations, signature-free Unicode KL-divergence and entropy detectors, and an optional Linux `--sandbox` canary runtime.
+`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, and adds opt-in `--profile release`. Version 0.4.0 adds Canonical-AST Merkle pinning with signed `skill.lock.json` attestations, signature-free Unicode KL-divergence and entropy detectors, and an optional Linux `--sandbox` canary runtime.
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
@@ -83,15 +83,12 @@ Python comment masking tokenizes a same-length view: CR becomes LF, and unpaired
 
 In executable scripts, `SG-DRP-001` ignores dropper text that appears only in comments. A real `curl … | sh` still blocks when it is executed, including inside strings, `eval`, command substitutions, or on a line that also has a trailing comment. Prompt-injection and suppression-marker checks still inspect comments.
 
-`SG-STL-001` treats `~/.claude/skills/`, `~/.cursor/skills/`, and `~/.codex/skills/` as skill install directories, and ignores plain `echo`/`printf` hints. Reads or copies of agent config (`settings.json`, `mcp.json`, tokens) and secret paths still block. `echo "$(cat ~/.ssh/id_rsa)"` still blocks.
+`SG-STL-001` treats `~/.claude/skills/` and `~/.codex/skills/` as skill install directories, and ignores plain `echo`/`printf` hints. Reads or copies of agent config (`settings.json`, `mcp.json`, tokens) and secret paths still block. `echo "$(cat ~/.ssh/id_rsa)"` still blocks.
 
 ## Guard skill
 
 Copy or install [`skill/`](skill/) into the agent skill path. The skill tells the agent to run `skill-gate` **before** installing, copying, trusting, or executing any third-party skill, repo, ZIP, or `SKILL.md`.
 
-## Cursor audit skills
-
-[`.cursor/skills/`](.cursor/skills/) vendors 16 documentation-only security audit skills for Cursor indexing. The tree holds markdown, licenses, and query files. These skills sit beside the scanner for review workflows; `pip` installs the scanner package alone.
 
 ## GitHub Action
 
