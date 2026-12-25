@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -122,6 +123,10 @@ _SENSITIVE_MARKERS = (
     ".anthropic",
     "secrets.json",
     "token",
+)
+_SKILL_INSTALL_PATH = re.compile(
+    r"(?i)(?:(?:~|\$HOME|\$\{HOME\})[/\\])?\.(?:claude|cursor|codex)[/\\]skills"
+    r"(?:[/\\](?!\.\.(?:[/\\]|$))[^\s\"']*)?"
 )
 _ENV_READS = {"environ", "getenv", "environb"}
 _SHELL_BINS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "pwsh"}
@@ -521,7 +526,8 @@ def _string_constants(node: ast.AST) -> Iterable[str]:
 
 
 def _text_is_sensitive(text: str) -> bool:
-    lowered = text.lower()
+    cleaned = text if ".." in text else _SKILL_INSTALL_PATH.sub("", text)
+    lowered = cleaned.lower()
     return any(marker in lowered for marker in _SENSITIVE_MARKERS)
 
 

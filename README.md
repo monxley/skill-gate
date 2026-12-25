@@ -2,7 +2,7 @@
 
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
-`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 adds anti-bypass and evasion hardening on top of the v0.1 detections: nested archives, disguised payloads, Unicode smuggling, de-obfuscation, AST folding, cross-file exfil, and multilingual prompt injection.
+`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict while cutting false-positive BLOCKs on installer comments, skill-directory hints, and opt-in compiled release audits.
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
@@ -13,6 +13,7 @@ python3 -m pip install .
 skill-gate scan ./candidate-skill
 skill-gate scan ./candidate-skill --json
 skill-gate scan ./bundle.zip --verify-pin <sha256>
+skill-gate scan ./compiled-release --profile release
 ```
 
 From a checkout, without installing:
@@ -26,6 +27,8 @@ Python 3.11+ stdlib only. No runtime third-party packages.
 Exit codes: `0` PASS, `10` WARN, `20` BLOCK, `2` scan error.
 
 `--fail-on warn` exits non-zero on WARN or BLOCK. `--fail-on block` exits non-zero only on BLOCK.
+
+The default `--profile skill` stays strict: unexpected ELF/PE/Mach-O files, 4 MiB per-file caps, and 32 MiB total caps still apply. Use `--profile release` only when auditing a compiled tool distribution. That profile allows expected native binaries under `bin/` and `lib/` (and `.so`/`.dylib`/`.dll`/`.exe`), raises caps to 512 MiB per file / 2 GiB total / 20,000 files, and treats compiled-distro assets such as `.blend`, `.cube`, `.spi1d`, fonts, EXR/HDR images, and compressed GPU kernels as documented release files. Unicode and hidden-markup checks still run on scripts and skill/docs, and stay strict in the default skill profile. Override caps with `--max-files`, `--max-bytes`, and `--max-file-bytes`. Disguised binaries, droppers, stealers, and prompt injection still fire in release mode.
 
 ## What it scans
 
@@ -65,6 +68,10 @@ Exit codes: `0` PASS, `10` WARN, `20` BLOCK, `2` scan error.
 
 Prose that merely mentions `~/.ssh` or `curl` is not treated as a dropper or stealer. Documentation warnings stay readable; actual command payloads still block.
 
+In executable scripts, `SG-DRP-001` ignores dropper text that appears only in comments. A real `curl … | sh` still blocks when it is executed, including inside strings, `eval`, command substitutions, or on a line that also has a trailing comment. Prompt-injection and suppression-marker checks still inspect comments.
+
+`SG-STL-001` treats `~/.claude/skills/`, `~/.cursor/skills/`, and `~/.codex/skills/` as skill install directories, and ignores plain `echo`/`printf` hints. Reads or copies of agent config (`settings.json`, `mcp.json`, tokens) and secret paths still block. `echo "$(cat ~/.ssh/id_rsa)"` still blocks.
+
 ## Guard skill
 
 Copy or install [`skill/`](skill/) into the agent skill path. The skill tells the agent to run `skill-gate` **before** installing, copying, trusting, or executing any third-party skill, repo, ZIP, or `SKILL.md`.
@@ -72,14 +79,14 @@ Copy or install [`skill/`](skill/) into the agent skill path. The skill tells th
 ## GitHub Action
 
 ```yaml
-- uses: monxley/skill-gate@v0.2.0
+- uses: monxley/skill-gate@v0.3.0
   with:
     path: skills/
     fail-on: block
     upload-sarif: "true"
 ```
 
-Pin the action to a reviewed commit SHA in production. This repository does not publish the `v0.2.0` tag until the owner reviews the release.
+Pin the action to a reviewed commit SHA in production. This repository does not publish the `v0.3.0` tag until the owner reviews the release. The Action keeps the default strict skill profile.
 
 ## Wardgate
 
@@ -99,7 +106,7 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 `--wardgate-preflight` emits `allow_install`, `block_reasons`, `warn_reasons`, and the starter policy in one JSON object.
 
-The `skill-gate/v1` required fields are unchanged in 0.2.0.
+The `skill-gate/v1` required fields are unchanged in 0.3.0.
 
 ## Bundling inside another skill
 

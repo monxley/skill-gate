@@ -66,4 +66,4 @@ If Wardgate later shells out to skill-gate or reimplements the gate:
 
 Do not treat a `PASS` as a safety guarantee. Static analysis can be bypassed; keep Landlock/seccomp and default-deny policy in the path.
 
-The `skill-gate/v1` JSON contract remains backward-compatible in scanner 0.2.0. Required fields are unchanged.
+The `skill-gate/v1` JSON contract remains backward-compatible in scanner 0.3.0. Required fields are unchanged.

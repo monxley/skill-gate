@@ -18,6 +18,8 @@ skill-gate scan <path> --json
 skill-gate scan <path> --verify-pin <sha256>
 ```
 
+Keep the default strict skill profile for third-party skills. Use `--profile release` only when the operator is auditing a compiled tool distribution, not when deciding whether to install a skill.
+
 If the `skill-gate` console script is unavailable:
 
 ```sh

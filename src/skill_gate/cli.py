@@ -17,7 +17,8 @@ from skill_gate.models import (
     Verdict,
     verdict_exit_code,
 )
-from skill_gate.scanner import DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES, ScanError, scan_path
+from skill_gate.profiles import PROFILE_RELEASE, PROFILE_SKILL
+from skill_gate.scanner import ScanError, scan_path
 from skill_gate.wardgate import emit_wardgate_policy, wardgate_preflight_summary
 
 
@@ -52,8 +53,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit the Wardgate preflight JSON contract",
     )
-    scan.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
-    scan.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    scan.add_argument(
+        "--profile",
+        choices=(PROFILE_SKILL, PROFILE_RELEASE),
+        default=PROFILE_SKILL,
+        help=(
+            "skill (default): strict AI-skill scan. "
+            "release: opt-in audit of compiled tool distributions "
+            "(expected native binaries, larger size caps, Blender/LUT assets)"
+        ),
+    )
+    scan.add_argument(
+        "--max-files",
+        type=int,
+        default=None,
+        help="Override the profile file-count cap",
+    )
+    scan.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        help="Override the profile total-byte cap",
+    )
+    scan.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=None,
+        help="Override the profile per-file byte cap",
+    )
     return parser
 
 
@@ -62,14 +89,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command != "scan":
         parser.error("unknown command")
-    if args.max_files <= 0 or args.max_bytes <= 0:
-        print("skill-gate: --max-files and --max-bytes must be positive", file=sys.stderr)
-        return EXIT_ERROR
+    for flag, value in (
+        ("--max-files", args.max_files),
+        ("--max-bytes", args.max_bytes),
+        ("--max-file-bytes", args.max_file_bytes),
+    ):
+        if value is not None and value <= 0:
+            print(f"skill-gate: {flag} must be positive", file=sys.stderr)
+            return EXIT_ERROR
     try:
         result = scan_path(
             args.path,
             max_files=args.max_files,
             max_bytes=args.max_bytes,
+            max_file_bytes=args.max_file_bytes,
+            profile=args.profile,
             verify_pin=args.verify_pin,
         )
     except ScanError as exc:

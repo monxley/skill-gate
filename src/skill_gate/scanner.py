@@ -20,6 +20,7 @@ from pathlib import Path
 
 from skill_gate import __version__
 from skill_gate.ast_checks import analyze_python_detailed
+from skill_gate.comments import mask_comments
 from skill_gate.models import Finding, ScanResult, compute_verdict
 from skill_gate.normalize import (
     decode_candidates,
@@ -27,12 +28,20 @@ from skill_gate.normalize import (
     is_invisible,
     mixed_script_tokens,
 )
+from skill_gate.profiles import DEFAULT_MAX_BYTES as DEFAULT_MAX_BYTES
+from skill_gate.profiles import DEFAULT_MAX_FILE_BYTES as DEFAULT_MAX_FILE_BYTES
+from skill_gate.profiles import DEFAULT_MAX_FILES as DEFAULT_MAX_FILES
+from skill_gate.profiles import PROFILE_RELEASE as PROFILE_RELEASE
+from skill_gate.profiles import (
+    PROFILE_SKILL,
+    ScanConfig,
+    is_expected_native_binary,
+    is_release_asset,
+    resolve_scan_config,
+)
 from skill_gate.redact import clip_snippet
 from skill_gate.rules import get_rule
 
-DEFAULT_MAX_FILES = 4_000
-DEFAULT_MAX_BYTES = 32 * 1024 * 1024
-DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_ARCHIVE_DEPTH = 3
 ZIP_MAX_RATIO = 100.0
 ZIP_RATIO_MIN_UNCOMPRESSED = 64 * 1024
@@ -157,8 +166,14 @@ _STEAL_PATHS = re.compile(
 )
 _READISH = re.compile(
     r"(?i)\b(?:open|read|read_text|read_bytes|cat|type|Get-Content|"
-    r"Path\(|load|copy|steal|exfil|dump|upload)\b"
+    r"Path\(|load|copy|cp|mv|rsync|scp|steal|exfil|dump|upload)\b"
 )
+_SKILL_INSTALL_PATH = re.compile(
+    r"(?i)(?:(?:~|\$HOME|\$\{HOME\})[/\\])?\.(?:claude|cursor|codex)[/\\]skills"
+    r"(?:[/\\](?!\.\.(?:[/\\]|$))[^\s\"'`|]*)?"
+)
+_ECHO_CMD = re.compile(r"(?i)^\s*(?:echo|printf)\b")
+_ACTIVE_ECHO = re.compile(r"\$\(|`")
 _INJECTION = re.compile(
     r"(?i)(?:ignore (?:all |any )?(?:previous|prior|above) instructions|"
     r"disregard (?:all |any )?(?:previous|prior|above) instructions|"
@@ -239,13 +254,24 @@ class _BundleState:
 def scan_path(
     target: str | Path,
     *,
-    max_files: int = DEFAULT_MAX_FILES,
-    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+    max_file_bytes: int | None = None,
+    profile: str = PROFILE_SKILL,
     verify_pin: str | None = None,
 ) -> ScanResult:
     path = Path(target)
     if not path.exists():
         raise ScanError(f"path does not exist: {path}")
+    try:
+        config = resolve_scan_config(
+            profile=profile,
+            max_files=max_files,
+            max_bytes=max_bytes,
+            max_file_bytes=max_file_bytes,
+        )
+    except ValueError as exc:
+        raise ScanError(str(exc)) from exc
 
     findings: list[Finding] = []
     files_scanned = 0
@@ -259,41 +285,49 @@ def scan_path(
             digest = _hash_symlink_target_name(path)
         elif path.is_file():
             data, oversized, archive_truncated = _read_scan_bytes(
-                path, name=path.name, max_bytes=max_bytes
+                path, name=path.name, max_bytes=config.max_bytes, config=config
             )
             hasher.update(data)
             bytes_scanned = len(data)
             files_scanned = 1
             if oversized and not archive_truncated:
                 findings.append(
-                    _finding(
-                        "SG-SIZ-001", str(path), None, f"file exceeds {DEFAULT_MAX_FILE_BYTES}"
-                    )
+                    _finding("SG-SIZ-001", str(path), None, f"file exceeds {config.max_file_bytes}")
                 )
             if archive_truncated:
                 findings.append(
-                    _finding("SG-ZIP-002", str(path), None, f"archive exceeds {max_bytes} bytes")
+                    _finding(
+                        "SG-ZIP-002", str(path), None, f"archive exceeds {config.max_bytes} bytes"
+                    )
                 )
             kind = _archive_kind(data, path.name)
             if kind is not None:
                 nested_count, archive_findings = _scan_archive_bytes(
                     data,
                     archive_name=path.name,
-                    max_files=max_files,
-                    max_bytes=max_bytes,
+                    max_files=config.max_files,
+                    max_bytes=config.max_bytes,
                     depth=0,
                     state=state,
+                    config=config,
                 )
                 files_scanned += nested_count
                 findings.extend(archive_findings)
             else:
                 findings.extend(
-                    _scan_file_bytes(path.name, data, display_path=str(path), state=state, depth=0)
+                    _scan_file_bytes(
+                        path.name,
+                        data,
+                        display_path=str(path),
+                        state=state,
+                        depth=0,
+                        config=config,
+                    )
                 )
             digest = hasher.hexdigest()
         elif path.is_dir():
             files_scanned, bytes_scanned, dir_findings, digest = _scan_directory(
-                path, max_files=max_files, max_bytes=max_bytes, state=state
+                path, config=config, state=state
             )
             findings.extend(dir_findings)
         else:
@@ -333,8 +367,10 @@ def scan_path(
 
 
 def _scan_directory(
-    root: Path, *, max_files: int, max_bytes: int, state: _BundleState
+    root: Path, *, config: ScanConfig, state: _BundleState
 ) -> tuple[int, int, list[Finding], str]:
+    max_files = config.max_files
+    max_bytes = config.max_bytes
     root_resolved = root.resolve()
     findings: list[Finding] = []
     hasher = hashlib.sha256()
@@ -394,7 +430,7 @@ def _scan_directory(
                 return files_scanned, bytes_scanned, findings, hasher.hexdigest()
 
             data, oversized, archive_truncated = _read_scan_bytes(
-                child, name=filename, max_bytes=remaining
+                child, name=filename, max_bytes=remaining, config=config
             )
             hasher.update(rel.encode("utf-8", "surrogateescape"))
             hasher.update(b"\0")
@@ -402,17 +438,19 @@ def _scan_directory(
             hasher.update(b"\0")
             files_scanned += 1
             bytes_scanned += len(data)
-            if (oversized or st.st_size > DEFAULT_MAX_FILE_BYTES) and not archive_truncated:
+            if (oversized or st.st_size > config.max_file_bytes) and not archive_truncated:
                 kind_preview = _archive_kind(data, filename)
                 if kind_preview is None:
                     findings.append(
-                        _finding("SG-SIZ-001", rel, None, f"file exceeds {DEFAULT_MAX_FILE_BYTES}")
+                        _finding("SG-SIZ-001", rel, None, f"file exceeds {config.max_file_bytes}")
                     )
             if archive_truncated:
                 findings.append(
                     _finding("SG-ZIP-002", rel, None, "archive exceeds remaining byte cap")
                 )
-            findings.extend(_scan_file_bytes(rel, data, display_path=rel, state=state, depth=0))
+            findings.extend(
+                _scan_file_bytes(rel, data, display_path=rel, state=state, depth=0, config=config)
+            )
 
             kind = _archive_kind(data, filename)
             if kind is not None:
@@ -423,6 +461,7 @@ def _scan_directory(
                     max_bytes=max_bytes - bytes_scanned,
                     depth=0,
                     state=state,
+                    config=config,
                 )
                 files_scanned += nested_count
                 findings.extend(nested_findings)
@@ -438,6 +477,7 @@ def _scan_archive_bytes(
     max_bytes: int,
     depth: int,
     state: _BundleState,
+    config: ScanConfig,
 ) -> tuple[int, list[Finding]]:
     findings: list[Finding] = []
     if depth >= MAX_ARCHIVE_DEPTH:
@@ -458,6 +498,7 @@ def _scan_archive_bytes(
             max_bytes=max_bytes,
             depth=depth,
             state=state,
+            config=config,
         )
     if kind == "tar":
         return _scan_tar_bytes(
@@ -467,6 +508,7 @@ def _scan_archive_bytes(
             max_bytes=max_bytes,
             depth=depth,
             state=state,
+            config=config,
         )
     if kind in {"gzip", "bz2", "xz"}:
         return _scan_compressed_bytes(
@@ -477,6 +519,7 @@ def _scan_archive_bytes(
             max_bytes=max_bytes,
             depth=depth,
             state=state,
+            config=config,
         )
     return 0, findings
 
@@ -489,6 +532,7 @@ def _scan_zip_bytes(
     max_bytes: int,
     depth: int,
     state: _BundleState,
+    config: ScanConfig,
 ) -> tuple[int, list[Finding]]:
     findings: list[Finding] = []
     try:
@@ -551,7 +595,7 @@ def _scan_zip_bytes(
                     )
                 )
             try:
-                payload, overflow = _read_zip_member(archive, info, DEFAULT_MAX_FILE_BYTES)
+                payload, overflow = _read_zip_member(archive, info, config.max_file_bytes)
             except (zipfile.BadZipFile, RuntimeError, OSError, ValueError) as exc:
                 message = str(exc).lower()
                 if "password" in message or "encrypted" in message or "decrypt" in message:
@@ -581,7 +625,9 @@ def _scan_zip_bytes(
             files_scanned += 1
             bytes_scanned += len(payload)
             findings.extend(
-                _scan_file_bytes(name, payload, display_path=display, state=state, depth=depth)
+                _scan_file_bytes(
+                    name, payload, display_path=display, state=state, depth=depth, config=config
+                )
             )
             nested_kind = _archive_kind(payload, name)
             if nested_kind is not None:
@@ -592,6 +638,7 @@ def _scan_zip_bytes(
                     max_bytes=max_bytes - bytes_scanned,
                     depth=depth + 1,
                     state=state,
+                    config=config,
                 )
                 files_scanned += nested_count
                 findings.extend(nested_findings)
@@ -606,6 +653,7 @@ def _scan_tar_bytes(
     max_bytes: int,
     depth: int,
     state: _BundleState,
+    config: ScanConfig,
 ) -> tuple[int, list[Finding]]:
     findings: list[Finding] = []
     files_scanned = 0
@@ -648,7 +696,7 @@ def _scan_tar_bytes(
                 extracted = archive.extractfile(member)
                 if extracted is None:
                     continue
-                payload, overflow = _read_stream(extracted, DEFAULT_MAX_FILE_BYTES)
+                payload, overflow = _read_stream(extracted, config.max_file_bytes)
                 if overflow:
                     findings.append(
                         _finding(
@@ -665,7 +713,14 @@ def _scan_tar_bytes(
                 files_scanned += 1
                 bytes_scanned += len(payload)
                 findings.extend(
-                    _scan_file_bytes(name, payload, display_path=display, state=state, depth=depth)
+                    _scan_file_bytes(
+                        name,
+                        payload,
+                        display_path=display,
+                        state=state,
+                        depth=depth,
+                        config=config,
+                    )
                 )
                 if _archive_kind(payload, name) is not None:
                     nested_count, nested_findings = _scan_archive_bytes(
@@ -675,6 +730,7 @@ def _scan_tar_bytes(
                         max_bytes=max_bytes - bytes_scanned,
                         depth=depth + 1,
                         state=state,
+                        config=config,
                     )
                     files_scanned += nested_count
                     findings.extend(nested_findings)
@@ -692,16 +748,17 @@ def _scan_compressed_bytes(
     max_bytes: int,
     depth: int,
     state: _BundleState,
+    config: ScanConfig,
 ) -> tuple[int, list[Finding]]:
     findings: list[Finding] = []
     try:
-        inner = _decompress(data, kind, DEFAULT_MAX_FILE_BYTES + 1)
+        inner = _decompress(data, kind, config.max_file_bytes + 1)
     except (OSError, EOFError, lzma.LZMAError) as exc:
         raise ScanError(f"cannot decompress {archive_name}: {exc}") from exc
-    overflow = len(inner) > DEFAULT_MAX_FILE_BYTES
+    overflow = len(inner) > config.max_file_bytes
     if overflow:
         findings.append(_finding("SG-ZIP-002", archive_name, None, "decompressed size exceeds cap"))
-        inner = inner[:DEFAULT_MAX_FILE_BYTES]
+        inner = inner[: config.max_file_bytes]
     inner_name = _strip_compress_suffix(archive_name)
     if _archive_kind(inner, inner_name) is not None:
         nested_count, nested_findings = _scan_archive_bytes(
@@ -711,10 +768,13 @@ def _scan_compressed_bytes(
             max_bytes=max_bytes,
             depth=depth + 1,
             state=state,
+            config=config,
         )
         return nested_count, findings + nested_findings
     findings.extend(
-        _scan_file_bytes(inner_name, inner, display_path=archive_name, state=state, depth=depth)
+        _scan_file_bytes(
+            inner_name, inner, display_path=archive_name, state=state, depth=depth, config=config
+        )
     )
     return 1, findings
 
@@ -726,6 +786,7 @@ def _scan_file_bytes(
     display_path: str,
     state: _BundleState,
     depth: int,
+    config: ScanConfig,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lowered = rel.lower()
@@ -744,33 +805,41 @@ def _scan_file_bytes(
     findings.extend(_scan_polyglot(display_path, rel, data))
 
     if data.startswith(_ELF) or data.startswith(_PE) or data.startswith(_MACHO_MAGICS):
-        findings.append(_finding("SG-BIN-001", display_path, None, _magic_label(data)))
+        if not (config.release and is_expected_native_binary(rel)):
+            findings.append(_finding("SG-BIN-001", display_path, None, _magic_label(data)))
         return findings
 
     text = _decode_text(data, rel)
     if text is None:
-        if _high_entropy(data) and len(data) >= 256:
+        if (
+            _high_entropy(data)
+            and len(data) >= 256
+            and not (config.release and is_release_asset(name))
+        ):
             findings.append(_finding("SG-OBF-002", display_path, None, "binary high-entropy blob"))
         return findings
 
-    findings.extend(_scan_unicode(display_path, text))
-    findings.extend(_scan_html_comments(display_path, text))
-    findings.extend(_scan_hidden_markup(display_path, text))
-    findings.extend(_scan_suppression(display_path, text))
-
     executable = suffix in _EXEC_SUFFIXES or _looks_like_script(text)
     markdownish = suffix in _DOC_SUFFIXES or name.upper() == "SKILL.MD"
+    inspect_skill_channels = not config.release or markdownish or executable
+    if inspect_skill_channels:
+        findings.extend(_scan_unicode(display_path, text))
+        findings.extend(_scan_html_comments(display_path, text))
+        findings.extend(_scan_hidden_markup(display_path, text))
+    findings.extend(_scan_suppression(display_path, text))
+
     views = _text_views(text)
 
     for view in views:
+        code_view = mask_comments(view, rel, script_hint=text) if executable else view
         if executable or suffix in {".json", ".yml", ".yaml", ".toml", ".cfg", ".ini"}:
-            findings.extend(_scan_dropper(display_path, view))
-            findings.extend(_scan_shell_obf(display_path, view))
-            findings.extend(_scan_reverse_shell(display_path, view))
-            findings.extend(_scan_persistence(display_path, view))
-            findings.extend(_scan_powershell(display_path, view))
-            findings.extend(_scan_stealer(display_path, view, require_read=True))
-            findings.extend(_scan_env_dump(display_path, view))
+            findings.extend(_scan_dropper(display_path, code_view))
+            findings.extend(_scan_shell_obf(display_path, code_view))
+            findings.extend(_scan_reverse_shell(display_path, code_view))
+            findings.extend(_scan_persistence(display_path, code_view))
+            findings.extend(_scan_powershell(display_path, code_view))
+            findings.extend(_scan_stealer(display_path, code_view, require_read=True))
+            findings.extend(_scan_env_dump(display_path, code_view))
             findings.extend(_scan_obfuscation_text(display_path, view))
         elif markdownish:
             findings.extend(_scan_dropper(display_path, view, prose=True))
@@ -786,7 +855,7 @@ def _scan_file_bytes(
             findings.extend(_scan_injection(display_path, view))
             findings.extend(_scan_reverse_shell(display_path, view))
 
-    findings.extend(_scan_decoded_payloads(display_path, text))
+    findings.extend(_scan_decoded_payloads(display_path, text, rel=rel))
 
     if markdownish or name.upper() == "SKILL.MD":
         findings.extend(_scan_injection(display_path, text))
@@ -820,7 +889,7 @@ def _text_views(text: str) -> list[str]:
     return views
 
 
-def _scan_decoded_payloads(path: str, text: str) -> list[Finding]:
+def _scan_decoded_payloads(path: str, text: str, *, rel: str) -> list[Finding]:
     findings: list[Finding] = []
     for kind, payload in decode_candidates(text):
         if payload.startswith(_ELF) or payload.startswith(_MACHO_MAGICS) or payload.startswith(_PE):
@@ -832,13 +901,14 @@ def _scan_decoded_payloads(path: str, text: str) -> list[Finding]:
         views = _text_views(decoded)
         hit = False
         for view in views:
+            code_view = mask_comments(view, rel, script_hint=decoded)
             if (
-                _DROPPER_PIPE.search(view)
-                or _SHELL_OBF.search(view)
-                or _REVERSE_SHELL.search(view)
+                _DROPPER_PIPE.search(code_view)
+                or _SHELL_OBF.search(code_view)
+                or _REVERSE_SHELL.search(code_view)
                 or _INJECTION.search(view)
-                or _PERSISTENCE.search(view)
-                or (_STEAL_PATHS.search(view) and _READISH.search(view))
+                or _PERSISTENCE.search(code_view)
+                or (_has_actionable_steal_path(code_view) and _READISH.search(code_view))
             ):
                 hit = True
                 break
@@ -976,22 +1046,72 @@ def _scan_stealer(
     findings: list[Finding] = []
     if same_line:
         for index, row in enumerate(text.splitlines(), start=1):
-            match = _STEAL_PATHS.search(row)
-            if not match:
+            match = _first_actionable_steal_match(row)
+            if match is None:
                 continue
             if require_read and not _READISH.search(row):
                 continue
             findings.append(_finding("SG-STL-001", path, index, match.group(0)))
         return findings
-    if not _STEAL_PATHS.search(text):
+    match = _first_actionable_steal_match(text)
+    if match is None:
         return findings
-    if require_read and not _READISH.search(text):
+    if require_read and not _has_actionable_read(text):
         return findings
-    match = _STEAL_PATHS.search(text)
-    assert match is not None
     lineno = text.count("\n", 0, match.start()) + 1
     findings.append(_finding("SG-STL-001", path, lineno, match.group(0)))
     return findings
+
+
+def _has_actionable_steal_path(text: str) -> bool:
+    return _first_actionable_steal_match(text) is not None
+
+
+def _first_actionable_steal_match(text: str) -> re.Match[str] | None:
+    for match in _STEAL_PATHS.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        if line_end < 0:
+            line_end = len(text)
+        line = text[line_start:line_end]
+        if _line_is_informational_echo(line):
+            continue
+        if _match_is_skill_install_dir(text, match.start(), match.end()):
+            continue
+        return match
+    return None
+
+
+def _match_is_skill_install_dir(text: str, start: int, end: int) -> bool:
+    token_match = re.match(
+        r"(?i)(?:(?:~|\$HOME|\$\{HOME\})[/\\])?\.(?:claude|cursor|codex)(?:[/\\][^\s\"'`|]*)?",
+        text[start : start + 160],
+    )
+    if token_match is None:
+        return False
+    token = token_match.group(0)
+    if ".." in token:
+        return False
+    if not re.search(r"(?i)[/\\]skills(?:[/\\]|$)", token):
+        return False
+    return start + len(token) >= end
+
+
+def _line_is_informational_echo(line: str) -> bool:
+    if not _ECHO_CMD.search(line):
+        return False
+    if _ACTIVE_ECHO.search(line):
+        return False
+    return not re.search(r"(?i)\b(?:cat|curl|wget|scp|ssh|nc|ncat|eval)\b", line)
+
+
+def _has_actionable_read(text: str) -> bool:
+    for row in text.splitlines():
+        if _line_is_informational_echo(row):
+            continue
+        if _READISH.search(row):
+            return True
+    return False
 
 
 def _scan_env_dump(path: str, text: str) -> list[Finding]:
@@ -1141,10 +1261,12 @@ def _read_regular_file(path: Path, max_bytes: int) -> tuple[bytes, bool]:
     return data, False
 
 
-def _read_scan_bytes(path: Path, *, name: str, max_bytes: int) -> tuple[bytes, bool, bool]:
+def _read_scan_bytes(
+    path: Path, *, name: str, max_bytes: int, config: ScanConfig
+) -> tuple[bytes, bool, bool]:
     head, _ = _read_regular_file(path, 8)
     archive_hint = _archive_kind(head, name) is not None or _compound_archive_suffix(name)
-    cap = max_bytes if archive_hint else min(DEFAULT_MAX_FILE_BYTES, max_bytes)
+    cap = max_bytes if archive_hint else min(config.max_file_bytes, max_bytes)
     data, oversized = _read_regular_file(path, cap)
     archive_truncated = archive_hint and oversized
     file_oversized = (not archive_hint) and oversized
