@@ -1,5 +1,7 @@
 # skill-gate
 
+**English** · [Русский](README.ru.md)
+
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
 `skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, adds opt-in `--profile release`, and vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/).
