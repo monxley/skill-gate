@@ -7,6 +7,7 @@ Use this after `skill-gate` returns `WARN`, or after `PASS` when the skill is ne
 - Confirm the publisher, repository URL, and release notes.
 - Prefer a full commit SHA over a tag or branch name.
 - Recompute `bundle_sha256` and compare it with the pin you recorded.
+- If `skill.lock.json` exists, run `skill-gate verify` and reject a Merkle, capability, verdict, or signature mismatch.
 
 ## Permissions
 

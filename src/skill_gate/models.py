@@ -89,7 +89,7 @@ class ScanResult:
     bundle_sha256: str = ""
     files_scanned: int = 0
     bytes_scanned: int = 0
-    tool_version: str = "0.3.0"
+    tool_version: str = "0.4.0"
     pin_verified: bool | None = None
     error: str | None = None
 

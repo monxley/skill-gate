@@ -4,7 +4,7 @@
 
 Статический сканер без внешних зависимостей, защитный skill, GitHub Action и набор preflight-инструментов Wardgate для сторонних skills AI-агентов.
 
-`skill-gate` проверяет файлы `SKILL.md`, вспомогательные скрипты, каталоги и архивы **без их выполнения**. Версия 0.2.0 усилила защиту от обхода и уклонения. Версия 0.3.0 сохраняет строгий профиль skill по умолчанию, снижает число ложных BLOCK на комментариях установщика, подсказках о каталогах skills и русском Markdown, укрепляет токенизатор Python против полезных нагрузок, которые его роняли, добавляет опциональный `--profile release` и включает 16 навыков аудита безопасности только из документации в [`.cursor/skills/`](.cursor/skills/).
+`skill-gate` проверяет файлы `SKILL.md`, вспомогательные скрипты, каталоги и архивы **без их выполнения**. Версия 0.2.0 усилила защиту от обхода и уклонения. Версия 0.3.0 сохраняет строгий профиль skill по умолчанию, снижает число ложных BLOCK на комментариях установщика, подсказках о каталогах skills и русском Markdown, укрепляет токенизатор Python против полезных нагрузок, которые его роняли, добавляет опциональный `--profile release` и включает 16 навыков аудита безопасности только из документации в [`.cursor/skills/`](.cursor/skills/). Версия 0.4.0 добавляет закрепление через Canonical-AST Merkle и подписанный `skill.lock.json`, статистические детекторы KL-дивергенции Unicode и энтропии без словаря сигнатур, а также опциональную Linux-песочницу `--sandbox` с канарейками.
 
 Сканер **не** гарантирует безопасность и не поймает каждую неизвестную полезную нагрузку. Статический анализ всё ещё можно обойти. Сочетайте сканирование с ручным ревью, закреплёнными SHA коммитов и песочницей вроде [Wardgate](https://github.com/monxley/wardgate).
 
@@ -16,6 +16,9 @@ skill-gate scan ./candidate-skill
 skill-gate scan ./candidate-skill --json
 skill-gate scan ./bundle.zip --verify-pin <sha256>
 skill-gate scan ./compiled-release --profile release
+skill-gate lock ./candidate-skill --out skill.lock.json
+skill-gate verify ./candidate-skill --lock skill.lock.json
+skill-gate scan ./candidate-skill --sandbox
 ```
 
 Из checkout, без установки:
@@ -37,19 +40,20 @@ PYTHONPATH=src python3 -m skill_gate scan ./candidate-skill
 | Область | Примеры | ID правил |
 | --- | --- | --- |
 | Нативный код / байткод | ELF, PE, Mach-O, `.pyc`, `__pycache__` | `SG-BIN-*` |
-| Unicode | zero-width, bidi, tags, variation selectors, fillers, гомоглифы, скрытые HTML-комментарии | `SG-UNI-*` |
+| Unicode | zero-width, bidi, tags, variation selectors, fillers, гомоглифы, скрытые HTML-комментарии, аномалии KL Unicode-блоков | `SG-UNI-*` |
 | Дропперы | `curl\|sh`, закодированные shell-конвейеры, `surge.sh`, URL с сырым IPv4 | `SG-DRP-*`, `SG-OBF-003` |
 | Инфостилеры | SSH/AWS/cookies/кошельки/каталоги агентов, хранилища браузеров, дампы `os.environ` | `SG-STL-*` |
-| Taint-анализ эксфильтрации | чтение секрета и исходящая сеть в одном файле и между файлами | `SG-EXF-001`, `SG-EXF-002` |
+| Taint-анализ эксфильтрации | чтение секрета и исходящая сеть в одном файле и между файлами, поток `input_context -> external_sink` | `SG-EXF-001`, `SG-EXF-002`, `SG-EXF-003` |
 | Персистентность | cron, rc-файлы, systemd/launchd, `sitecustomize.py`, `*.pth` | `SG-PER-*` |
 | Python AST | свёрнутые `eval`/`exec`, динамический импорт, `shell=True`, pickle/ctypes/runpy | `SG-AST-*` |
 | JavaScript | `child_process`, `eval`/`Function`, чтение env/fs вместе с `fetch` | `SG-AST-005` |
-| Обфускация | закодированные команды PowerShell, упакованные blob, декодированные вредоносные полезные нагрузки | `SG-OBF-*` |
+| Обфускация | закодированные команды PowerShell, упакованные blob, декодированные вредоносные полезные нагрузки, скользящая энтропия | `SG-OBF-*` |
 | Цепочка поставки | хуки `package.json`, лишние индексы, зависимости по сырым URL, токены в `.npmrc` | `SG-SUP-*` |
 | Prompt injection | перехваты на английском и русском, скрытая разметка, эксфильтрация через Markdown URL, frontmatter | `SG-INJ-*` |
 | Архивы / пути | zip-slip, бомбы, шифрование, вложенная глубина, полиглоты, symlink с выходом наружу | `SG-ZIP-*`, `SG-POL-001`, `SG-SYM-001`, `SG-SIZ-001` |
 | Reverse shell | `/dev/tcp`, `nc -e`, `ncat`, `socat`, `mkfifo` | `SG-REV-001` |
-| Проверка пина | детерминированный `bundle_sha256`, `--verify-pin` | `SG-PIN-001` |
+| Проверка пина | детерминированный `bundle_sha256`, `--verify-pin`, Canonical-AST Merkle `skill.lock.json` | `SG-PIN-001`, `SG-PIN-002` |
+| Канарейка runtime | опциональный Linux `--sandbox` с поддельными `~/.ssh/id_ed25519` и `.env` | `SG-SBX-*` |
 
 ## Матрица защиты от обхода
 
@@ -92,7 +96,7 @@ PYTHONPATH=src python3 -m skill_gate scan ./candidate-skill
 ## GitHub Action
 
 ```yaml
-- uses: monxley/skill-gate@v0.3.0
+- uses: monxley/skill-gate@v0.4.0
   with:
     path: skills/
     fail-on: block
@@ -119,7 +123,33 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 `--wardgate-preflight` выдаёт `allow_install`, `block_reasons`, `warn_reasons` и стартовую политику в одном JSON-объекте.
 
-Обязательные поля `skill-gate/v1` в 0.3.0 не изменились.
+Обязательные поля `skill-gate/v1` в 0.4.0 не изменились.
+
+## Аттестация lockfile
+
+`skill-gate lock` записывает `skill.lock.json` в стиле in-toto. Дайджест субъекта — **корень Canonical-AST Merkle**:
+
+- Python разбирается в AST и хешируется без комментариев, пустых строк и позиций в исходнике.
+- `SKILL.md` / Markdown / shell / JSON нормализуются по переводам строк и хешируются как структурные блоки (JSON сортируется по ключам).
+- Листья сортируются по пути и сворачиваются в детерминированное дерево Merkle.
+
+В предикате: `ast_merkle_root`, `declared_capabilities`, `taint_verdict`, `scanner_version`. Если задан `SKILL_GATE_HMAC_KEY` / `SKILL_GATE_ED25519_KEY` (или соответствующий `*_FILE` / `--hmac-key-file` / `--ed25519-key-file`), утверждение подписывается HMAC-SHA256 или Ed25519 только средствами stdlib.
+
+`skill-gate verify` заново считает корень Merkle, capabilities и taint verdict. Внедрённая инструкция, новый сетевой или файловый вызов либо сломанная подпись ломают проверку до загрузки skill агентом. Правки Python, которые меняют только комментарии или пробелы, сохраняют тот же AST-корень.
+
+## Статистические zero-day детекторы
+
+Независимо от словаря регулярных выражений сканер:
+
+- Считает KL-дивергенцию гистограммы Unicode-блоков по файлу или секции Markdown и ловит скрытые zero-width символы, BiDi override и mixed-script гомоглифы (`SG-UNI-004`).
+- Считает скользящую энтропию Шеннона по закодированным фрагментам и ловит упакованные дропперы (`SG-OBF-005`).
+- Помечает потоки `input_context -> external_sink` в тексте skill и во вспомогательном коде (`SG-EXF-003`).
+
+Чистые английские и русские skills остаются в зоне PASS/WARN; детекторы не срабатывают на двуязычные диапазоны regex, `ЮKassa` и `КвN`.
+
+## Опциональная runtime-песочница с канарейками
+
+Обычный `scan` по-прежнему не выполняет код кандидата. `--sandbox` доступен только на Linux и включается явно. Если есть `bwrap` или `unshare -r -n`, скрипты skill запускаются во временном HOME/root с подложенными канарейками `~/.ssh/id_ed25519` и `.env`. Чтение или утечка канарейки — `SG-SBX-001`. Если изоляция недоступна, сканер сообщает `SG-SBX-002` и продолжает работу.
 
 ## Встраивание в другой skill
 
@@ -134,7 +164,7 @@ python3 skill-gate.pyz scan ./candidate-skill
 
 ## Ограничения
 
-- Статическое сканирование никогда не выполняет skill, поэтому полезные нагрузки, которые проявляются только во время работы, могут спрятаться.
+- Обычное статическое сканирование никогда не выполняет skill, поэтому полезные нагрузки, которые проявляются только во время работы, могут спрятаться, если не включён Linux `--sandbox`.
 - Эвристики могут пропустить новую обфускацию и всё ещё давать ложные срабатывания на необычном, но честном коде.
 - Вложенный осмотр ограничен; при превышении лимита глубины поднимается находка, но экзотические форматы архивов вне ZIP/TAR/gzip/bzip2/xz полностью не разбираются.
 - Декодирование в памяти ограничено по глубине и размеру. Глубокие или собственные кодировки всё ещё могут спрятать содержимое.
@@ -149,7 +179,7 @@ ruff check
 mypy src
 ```
 
-Набор v0.3.0 в этом дереве: **111 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
+Набор v0.4.0 в этом дереве: **134 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
 
 ## Лицензия
 

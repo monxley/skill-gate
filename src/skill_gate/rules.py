@@ -307,6 +307,51 @@ RULES: dict[str, Rule] = {
         "Broad allowed-tools such as Bash(*) or injected frontmatter expand skill power.",
         "Declare the minimum tools the skill needs. Do not request shell wildcards.",
     ),
+    "SG-UNI-004": _rule(
+        "SG-UNI-004",
+        Severity.HIGH,
+        "Unicode block distribution anomaly (KL-divergence)",
+        "Hidden zero-width characters, BiDi overrides, and mixed-script homoglyphs "
+        "shift a file's Unicode-block histogram even when no fixed regex matches.",
+        "Strip unexpected scripts and invisible format characters, then re-scan.",
+    ),
+    "SG-OBF-005": _rule(
+        "SG-OBF-005",
+        Severity.MEDIUM,
+        "Sliding-window Shannon entropy indicates a packed payload",
+        "High-entropy encoded windows hide droppers that evade dictionary signatures.",
+        "Replace opaque blobs with readable source or a reviewed, pinned artifact.",
+    ),
+    "SG-EXF-003": _rule(
+        "SG-EXF-003",
+        Severity.HIGH,
+        "Suspicious input_context to external_sink flow",
+        "Skill text or code that takes conversation/context and sends it to a network "
+        "sink is a prompt-injection exfiltration path.",
+        "Keep user context local. Do not forward prompts, history, or stdin to remote hosts.",
+    ),
+    "SG-SBX-001": _rule(
+        "SG-SBX-001",
+        Severity.CRITICAL,
+        "Sandbox canary credential was read or exfiltrated",
+        "A skill script opened or copied the planted ~/.ssh/id_ed25519 or .env canary.",
+        "Do not install. Remove credential reads and outbound copies from the skill.",
+    ),
+    "SG-SBX-002": _rule(
+        "SG-SBX-002",
+        Severity.INFO,
+        "Runtime canary sandbox skipped",
+        "Linux unshare/bwrap isolation was unavailable, so runtime canaries did not run.",
+        "Re-run --sandbox on Linux with util-linux unshare or bubblewrap installed.",
+    ),
+    "SG-PIN-002": _rule(
+        "SG-PIN-002",
+        Severity.CRITICAL,
+        "skill.lock.json attestation does not match the skill tree",
+        "A Canonical-AST Merkle, capability, verdict, or signature mismatch means the "
+        "loaded skill is not the attested artifact.",
+        "Stop. Re-review the skill, then regenerate skill.lock.json from a trusted scan.",
+    ),
 }
 
 

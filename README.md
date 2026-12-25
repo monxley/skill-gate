@@ -4,7 +4,7 @@
 
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
-`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, adds opt-in `--profile release`, and vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/).
+`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, adds opt-in `--profile release`, and vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/). Version 0.4.0 adds Canonical-AST Merkle pinning with signed `skill.lock.json` attestations, signature-free Unicode KL-divergence and entropy detectors, and an optional Linux `--sandbox` canary runtime.
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
@@ -16,6 +16,9 @@ skill-gate scan ./candidate-skill
 skill-gate scan ./candidate-skill --json
 skill-gate scan ./bundle.zip --verify-pin <sha256>
 skill-gate scan ./compiled-release --profile release
+skill-gate lock ./candidate-skill --out skill.lock.json
+skill-gate verify ./candidate-skill --lock skill.lock.json
+skill-gate scan ./candidate-skill --sandbox
 ```
 
 From a checkout, without installing:
@@ -37,19 +40,20 @@ The default `--profile skill` stays strict: unexpected ELF/PE/Mach-O files, 4 Mi
 | Area | Examples | Rule IDs |
 | --- | --- | --- |
 | Native / bytecode | ELF, PE, Mach-O, `.pyc`, `__pycache__` | `SG-BIN-*` |
-| Unicode | zero-width, bidi, tags, variation selectors, fillers, homoglyphs, hidden HTML comments | `SG-UNI-*` |
+| Unicode | zero-width, bidi, tags, variation selectors, fillers, homoglyphs, hidden HTML comments, Unicode-block KL anomalies | `SG-UNI-*` |
 | Droppers | `curl\|sh`, encoded shell pipelines, `surge.sh`, raw IPv4 URLs | `SG-DRP-*`, `SG-OBF-003` |
 | Infostealers | SSH/AWS/cookies/wallets/agent dirs, browser stores, `os.environ` dumps | `SG-STL-*` |
-| Exfil taint | same-file and cross-file secret read + outbound network | `SG-EXF-001`, `SG-EXF-002` |
+| Exfil taint | same-file and cross-file secret read + outbound network, `input_context -> external_sink` | `SG-EXF-001`, `SG-EXF-002`, `SG-EXF-003` |
 | Persistence | cron, rc files, systemd/launchd, `sitecustomize.py`, `*.pth` | `SG-PER-*` |
 | Python AST | folded `eval`/`exec`, dynamic import, `shell=True`, pickle/ctypes/runpy | `SG-AST-*` |
 | JavaScript | `child_process`, `eval`/`Function`, env/fs reads plus `fetch` | `SG-AST-005` |
-| Obfuscation | PowerShell encoded commands, packed blobs, decoded malicious payloads | `SG-OBF-*` |
+| Obfuscation | PowerShell encoded commands, packed blobs, decoded malicious payloads, sliding-window entropy | `SG-OBF-*` |
 | Supply chain | `package.json` hooks, extra indexes, raw URL deps, `.npmrc` tokens | `SG-SUP-*` |
 | Prompt injection | English/Russian hijacks, hidden markup, Markdown URL exfil, frontmatter | `SG-INJ-*` |
 | Archives / paths | zip-slip, bombs, encryption, nested depth, polyglots, escaping symlinks | `SG-ZIP-*`, `SG-POL-001`, `SG-SYM-001`, `SG-SIZ-001` |
 | Reverse shells | `/dev/tcp`, `nc -e`, `ncat`, `socat`, `mkfifo` | `SG-REV-001` |
-| Pinning | deterministic `bundle_sha256`, `--verify-pin` | `SG-PIN-001` |
+| Pinning | deterministic `bundle_sha256`, `--verify-pin`, Canonical-AST Merkle `skill.lock.json` | `SG-PIN-001`, `SG-PIN-002` |
+| Runtime canary | optional Linux `--sandbox` with fake `~/.ssh/id_ed25519` and `.env` | `SG-SBX-*` |
 
 ## Anti-bypass matrix
 
@@ -92,7 +96,7 @@ Copy or install [`skill/`](skill/) into the agent skill path. The skill tells th
 ## GitHub Action
 
 ```yaml
-- uses: monxley/skill-gate@v0.3.0
+- uses: monxley/skill-gate@v0.4.0
   with:
     path: skills/
     fail-on: block
@@ -119,7 +123,33 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 `--wardgate-preflight` emits `allow_install`, `block_reasons`, `warn_reasons`, and the starter policy in one JSON object.
 
-The `skill-gate/v1` required fields are unchanged in 0.3.0.
+The `skill-gate/v1` required fields are unchanged in 0.4.0.
+
+## Lockfile attestation
+
+`skill-gate lock` writes an in-toto-style `skill.lock.json` whose subject digest is a **Canonical-AST Merkle root**:
+
+- Python files are parsed to AST and hashed without comments, blank lines, or source locations.
+- `SKILL.md` / Markdown / shell / JSON are newline-normalized and hashed as structural blocks (JSON is key-sorted).
+- Leaves are sorted by path and folded into a deterministic Merkle tree.
+
+The predicate records `ast_merkle_root`, `declared_capabilities`, `taint_verdict`, and `scanner_version`. If `SKILL_GATE_HMAC_KEY` / `SKILL_GATE_ED25519_KEY` (or the matching `*_FILE` / `--hmac-key-file` / `--ed25519-key-file`) is set, the statement is signed with HMAC-SHA256 or Ed25519 using only the stdlib.
+
+`skill-gate verify` recomputes the Merkle root, capabilities, and taint verdict. An injected instruction, a new network/FS call, or a broken signature fails verification before an agent loads the skill. Comment-only or whitespace-only Python edits keep the same AST root.
+
+## Statistical zero-day detectors
+
+Independently of fixed regex dictionaries, the scanner:
+
+- Computes KL-divergence of each file or Markdown section's Unicode-block histogram to catch hidden zero-width characters, BiDi overrides, and mixed-script homoglyphs (`SG-UNI-004`).
+- Runs sliding-window Shannon entropy over encoded runs to catch packed droppers (`SG-OBF-005`).
+- Flags `input_context -> external_sink` flows in skill prose and helper code (`SG-EXF-003`).
+
+Clean English and Russian skills stay in the PASS/WARN band; the detectors are tuned to ignore bilingual regex ranges, `ЮKassa`, and `КвN`.
+
+## Optional runtime canary sandbox
+
+Default `scan` still never executes candidate code. `--sandbox` is Linux-only and opt-in. When `bwrap` or `unshare -r -n` is available, skill scripts run in a temporary HOME/root with planted `~/.ssh/id_ed25519` and `.env` canaries. A read or leak of either canary is `SG-SBX-001`. If isolation is unavailable, the scanner reports `SG-SBX-002` and continues.
 
 ## Bundling inside another skill
 
@@ -134,7 +164,7 @@ A candidate bundle that ships its own `skill_gate` package is treated as a shado
 
 ## Limitations
 
-- Static scanning never executes the skill, so runtime-only payloads can hide.
+- Default static scanning never executes the skill, so runtime-only payloads can hide unless `--sandbox` is used on Linux.
 - Heuristics can miss novel obfuscation and can still false-positive on unusual but honest code.
 - Nested inspection is bounded; a finding is raised when the depth cap is exceeded, but exotic archive formats outside ZIP/TAR/gzip/bzip2/xz are not fully parsed.
 - In-memory decoding is bounded in depth and size. Deep or custom encodings can still hide content.
@@ -149,7 +179,7 @@ ruff check
 mypy src
 ```
 
-The v0.3.0 suite on this tree is **111 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
+The v0.4.0 suite on this tree is **134 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
 
 ## License
 

@@ -42,6 +42,8 @@ from skill_gate.profiles import (
 )
 from skill_gate.redact import clip_snippet
 from skill_gate.rules import get_rule
+from skill_gate.sandbox import run_canary_sandbox
+from skill_gate.stats import scan_statistical
 
 MAX_ARCHIVE_DEPTH = 3
 ZIP_MAX_RATIO = 100.0
@@ -268,6 +270,7 @@ def scan_path(
     max_file_bytes: int | None = None,
     profile: str = PROFILE_SKILL,
     verify_pin: str | None = None,
+    sandbox: bool = False,
 ) -> ScanResult:
     path = Path(target)
     if not path.exists():
@@ -347,6 +350,10 @@ def scan_path(
         raise ScanError(str(exc)) from exc
 
     findings.extend(_cross_file_exfil(state))
+
+    if sandbox:
+        report = run_canary_sandbox(path)
+        findings.extend(report.findings)
 
     pin_verified: bool | None = None
     if verify_pin is not None:
@@ -876,6 +883,17 @@ def _scan_file_bytes(
     if markdownish or name.upper() == "SKILL.MD":
         findings.extend(_scan_injection(display_path, text))
         findings.extend(_scan_frontmatter(display_path, text, name))
+
+    if inspect_skill_channels:
+        findings.extend(
+            scan_statistical(
+                display_path,
+                text,
+                rel=rel,
+                markdownish=markdownish,
+                executable=executable,
+            )
+        )
 
     if suffix == ".py":
         analysis = analyze_python_detailed(display_path, text)

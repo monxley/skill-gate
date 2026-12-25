@@ -8,6 +8,14 @@ import sys
 from collections.abc import Sequence
 
 from skill_gate import __version__
+from skill_gate.lockfile import (
+    LockError,
+    load_ed25519_seed,
+    load_hmac_key,
+    lock_verdict,
+    verify_lock,
+    write_lock,
+)
 from skill_gate.models import (
     EXIT_BLOCK,
     EXIT_ERROR,
@@ -26,7 +34,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skill-gate",
         description=(
-            "Static security scanner for third-party AI agent skills. Never executes scanned code."
+            "Static security scanner for third-party AI agent skills. "
+            "Default scan never executes scanned code."
         ),
     )
     parser.add_argument("--version", action="version", version=f"skill-gate {__version__}")
@@ -81,14 +90,59 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override the profile per-file byte cap",
     )
+    scan.add_argument(
+        "--sandbox",
+        action="store_true",
+        help=(
+            "Linux-only: run skill scripts in an ephemeral unshare/bwrap canary sandbox "
+            "with fake ~/.ssh/id_ed25519 and .env files"
+        ),
+    )
+
+    lock = sub.add_parser("lock", help="Write a Canonical-AST Merkle skill.lock.json attestation")
+    lock.add_argument("path", help="Skill directory or file to attest")
+    lock.add_argument(
+        "--out",
+        default="skill.lock.json",
+        help="Output lockfile path (default: skill.lock.json)",
+    )
+    lock.add_argument(
+        "--hmac-key-file", default=None, help="HMAC key file (or SKILL_GATE_HMAC_KEY)"
+    )
+    lock.add_argument(
+        "--ed25519-key-file",
+        default=None,
+        help="Ed25519 seed file, 32 raw bytes or hex (or SKILL_GATE_ED25519_KEY)",
+    )
+
+    verify = sub.add_parser("verify", help="Verify a skill tree against skill.lock.json")
+    verify.add_argument("path", help="Skill directory or file to verify")
+    verify.add_argument("--lock", required=True, help="Path to skill.lock.json")
+    verify.add_argument(
+        "--hmac-key-file", default=None, help="HMAC key file (or SKILL_GATE_HMAC_KEY)"
+    )
+    verify.add_argument(
+        "--ed25519-key-file",
+        default=None,
+        help="Ed25519 seed file (or SKILL_GATE_ED25519_KEY)",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command != "scan":
-        parser.error("unknown command")
+    if args.command == "scan":
+        return _cmd_scan(args)
+    if args.command == "lock":
+        return _cmd_lock(args)
+    if args.command == "verify":
+        return _cmd_verify(args)
+    parser.error("unknown command")
+    return EXIT_ERROR
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
     for flag, value in (
         ("--max-files", args.max_files),
         ("--max-bytes", args.max_bytes),
@@ -105,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_file_bytes=args.max_file_bytes,
             profile=args.profile,
             verify_pin=args.verify_pin,
+            sandbox=args.sandbox,
         )
     except ScanError as exc:
         print(f"skill-gate: {exc}", file=sys.stderr)
@@ -112,6 +167,53 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _emit(args, result)
     return _exit_code(result, args.fail_on)
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    try:
+        hmac_key = load_hmac_key(key_file=args.hmac_key_file)
+        ed25519_seed = load_ed25519_seed(key_file=args.ed25519_key_file)
+        payload = write_lock(
+            args.path,
+            args.out,
+            hmac_key=hmac_key,
+            ed25519_seed=ed25519_seed,
+        )
+    except (LockError, OSError, ValueError) as exc:
+        print(f"skill-gate: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    predicate = payload["predicate"]
+    print(f"wrote {args.out}")
+    print(f"ast_merkle_root: {predicate['ast_merkle_root']}")
+    print(f"taint_verdict: {predicate['taint_verdict']}")
+    print(f"declared_capabilities: {', '.join(predicate['declared_capabilities']) or 'none'}")
+    if "signature" in payload:
+        print(f"signature: {payload['signature']['alg']}")
+    verdict = lock_verdict(payload)
+    if verdict is None:
+        return EXIT_PASS
+    return verdict_exit_code(verdict)
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    try:
+        hmac_key = load_hmac_key(key_file=args.hmac_key_file)
+        ed25519_seed = load_ed25519_seed(key_file=args.ed25519_key_file)
+        ok, reason, payload = verify_lock(
+            args.path,
+            args.lock,
+            hmac_key=hmac_key,
+            ed25519_seed=ed25519_seed,
+        )
+    except (LockError, OSError, ValueError) as exc:
+        print(f"skill-gate: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    predicate = payload.get("predicate", {})
+    print(f"ast_merkle_root: {predicate.get('ast_merkle_root', '')}")
+    print(f"verify: {'PASS' if ok else 'FAIL'} ({reason})")
+    if ok:
+        return EXIT_PASS
+    return EXIT_BLOCK
 
 
 def _emit(args: argparse.Namespace, result: ScanResult) -> None:
