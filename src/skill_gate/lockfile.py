@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from skill_gate import __version__
-from skill_gate.ed25519 import parse_seed, public_key_from_seed, sign, verify
+from skill_gate.ed25519 import parse_public_key, parse_seed, public_key_from_seed, sign, verify
+from skill_gate.jcs import canonicalize
 from skill_gate.merkle import MerkleError, build_merkle_tree
 from skill_gate.models import ScanResult, Verdict
 from skill_gate.scanner import ScanError, scan_path
@@ -44,9 +45,7 @@ class LockError(Exception):
 
 
 def canonical_json(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
+    return canonicalize(payload)
 
 
 def declared_capabilities(target: str | Path) -> list[str]:
@@ -143,6 +142,8 @@ def verify_lock(
     *,
     hmac_key: bytes | None = None,
     ed25519_seed: bytes | None = None,
+    ed25519_public_key: bytes | None = None,
+    require_signature: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     path = Path(lock_path)
     try:
@@ -152,6 +153,9 @@ def verify_lock(
         raise LockError(f"cannot read lockfile: {exc}") from exc
     if not isinstance(payload, dict):
         raise LockError("lockfile must be a JSON object")
+    statement_ok, statement_reason = _verify_in_toto_statement(payload)
+    if not statement_ok:
+        return False, statement_reason, payload
     predicate = payload.get("predicate")
     if not isinstance(predicate, dict):
         raise LockError("lockfile missing predicate")
@@ -179,16 +183,30 @@ def verify_lock(
     if expected_verdict != scan_result.verdict.value:
         return False, "taint_verdict mismatch", payload
 
+    files_ok, files_reason = _verify_file_leaves(predicate, tree.files)
+    if not files_ok:
+        return False, files_reason, payload
+
     signature = payload.get("signature")
-    if signature is not None:
-        ok, reason = _verify_signature(
-            payload,
-            signature,
-            hmac_key=hmac_key,
-            ed25519_seed=ed25519_seed,
-        )
-        if not ok:
-            return False, reason, payload
+    must_verify = (
+        require_signature
+        or hmac_key is not None
+        or ed25519_seed is not None
+        or ed25519_public_key is not None
+    )
+    if signature is None:
+        if must_verify:
+            return False, "signature missing", payload
+        return True, "ok", payload
+    ok, reason = _verify_signature(
+        payload,
+        signature,
+        hmac_key=hmac_key,
+        ed25519_seed=ed25519_seed,
+        ed25519_public_key=ed25519_public_key,
+    )
+    if not ok:
+        return False, reason, payload
     return True, "ok", payload
 
 
@@ -223,6 +241,23 @@ def load_ed25519_seed(
     value = environ.get("SKILL_GATE_ED25519_KEY")
     if value:
         return parse_seed(value)
+    return None
+
+
+def load_ed25519_public_key(
+    *,
+    key_file: str | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes | None:
+    environ = env if env is not None else os.environ
+    if key_file:
+        return parse_public_key(Path(key_file).read_bytes())
+    file_hint = environ.get("SKILL_GATE_ED25519_PUBLIC_KEY_FILE")
+    if file_hint:
+        return parse_public_key(Path(file_hint).read_bytes())
+    value = environ.get("SKILL_GATE_ED25519_PUBLIC_KEY")
+    if value:
+        return parse_public_key(value)
     return None
 
 
@@ -262,12 +297,59 @@ def _sign_statement(
     return None
 
 
+def _verify_in_toto_statement(payload: dict[str, Any]) -> tuple[bool, str]:
+    if payload.get("_type") != STATEMENT_TYPE:
+        return False, "in-toto statement _type mismatch"
+    if payload.get("predicateType") != PREDICATE_TYPE:
+        return False, "in-toto predicateType mismatch"
+    predicate = payload.get("predicate")
+    if not isinstance(predicate, dict):
+        return False, "lockfile missing predicate"
+    if predicate.get("schema") != LOCK_SCHEMA:
+        return False, "lockfile schema mismatch"
+    expected_root = predicate.get("ast_merkle_root")
+    subject = payload.get("subject")
+    if not isinstance(subject, list) or not subject:
+        return False, "in-toto subject missing"
+    first = subject[0]
+    if not isinstance(first, dict):
+        return False, "in-toto subject digest missing"
+    digest = first.get("digest")
+    if not isinstance(digest, dict):
+        return False, "in-toto subject digest missing"
+    subject_sha = digest.get("sha256")
+    if not isinstance(expected_root, str) or subject_sha != expected_root:
+        return False, "in-toto subject digest mismatch"
+    return True, "ok"
+
+
+def _verify_file_leaves(predicate: dict[str, Any], files: tuple[Any, ...]) -> tuple[bool, str]:
+    recorded = predicate.get("files")
+    if recorded is None:
+        return True, "ok"
+    if not isinstance(recorded, list):
+        return False, "lockfile files list is invalid"
+    actual = [
+        {
+            "path": leaf.path,
+            "kind": leaf.kind,
+            "content_sha256": leaf.content_sha256,
+            "leaf_sha256": leaf.leaf_sha256,
+        }
+        for leaf in files
+    ]
+    if recorded != actual:
+        return False, "lockfile files mismatch"
+    return True, "ok"
+
+
 def _verify_signature(
     payload: dict[str, Any],
     signature: object,
     *,
     hmac_key: bytes | None,
     ed25519_seed: bytes | None,
+    ed25519_public_key: bytes | None,
 ) -> tuple[bool, str]:
     if not isinstance(signature, dict):
         return False, "signature is not an object"
@@ -275,6 +357,14 @@ def _verify_signature(
     value = signature.get("value")
     if not isinstance(alg, str) or not isinstance(value, str):
         return False, "signature missing alg/value"
+    expected_alg = _expected_alg(
+        hmac_key=hmac_key,
+        ed25519_seed=ed25519_seed,
+        ed25519_public_key=ed25519_public_key,
+        embedded_alg=alg,
+    )
+    if expected_alg is not None and alg != expected_alg:
+        return False, f"signature algorithm {alg} does not match pinned {expected_alg} policy"
     body = {key: item for key, item in payload.items() if key != "signature"}
     message = canonical_json(body)
     if alg == "hmac-sha256":
@@ -289,18 +379,40 @@ def _verify_signature(
         if not isinstance(public_hex, str):
             return False, "Ed25519 signature missing public_key"
         try:
-            public = bytes.fromhex(public_hex)
+            embedded = bytes.fromhex(public_hex)
             sig = bytes.fromhex(value)
         except ValueError:
             return False, "Ed25519 signature is not hex"
+        pinned = ed25519_public_key
         if ed25519_seed is not None:
             derived = public_key_from_seed(ed25519_seed)
-            if derived != public:
+            if pinned is not None and pinned != derived:
                 return False, "Ed25519 public key does not match provided seed"
-        if not verify(public, message, sig):
+            pinned = derived
+        if pinned is None:
+            return False, "Ed25519 signature requires a pinned ed25519_public_key trust anchor"
+        if embedded != pinned:
+            return False, "Ed25519 public key does not match pinned trust anchor"
+        if not verify(pinned, message, sig):
             return False, "Ed25519 signature mismatch"
         return True, "ok"
     return False, f"unsupported signature alg {alg}"
+
+
+def _expected_alg(
+    *,
+    hmac_key: bytes | None,
+    ed25519_seed: bytes | None,
+    ed25519_public_key: bytes | None,
+    embedded_alg: str,
+) -> str | None:
+    if hmac_key is not None and ed25519_seed is None and ed25519_public_key is None:
+        return "hmac-sha256"
+    if hmac_key is None and (ed25519_seed is not None or ed25519_public_key is not None):
+        return "ed25519"
+    if hmac_key is not None and (ed25519_seed is not None or ed25519_public_key is not None):
+        return embedded_alg
+    return None
 
 
 def _iter_files(path: Path) -> list[tuple[str, bytes]]:

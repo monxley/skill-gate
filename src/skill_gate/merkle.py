@@ -49,17 +49,29 @@ def sha256_hex(data: bytes) -> str:
 
 
 def merkle_root_from_leaves(leaves: list[str]) -> str:
+    """RFC 6962 Merkle Tree Hash with 0x00/0x01 domain separation.
+
+    Odd leaf counts split at the largest power of two strictly less than n.
+    The last leaf is never duplicated, which closes CVE-2012-2459.
+    """
     if not leaves:
         return sha256_hex(b"skill-gate-merkle-empty")
-    level = list(leaves)
-    while len(level) > 1:
-        if len(level) % 2 == 1:
-            level.append(level[-1])
-        nxt: list[str] = []
-        for index in range(0, len(level), 2):
-            nxt.append(sha256_hex((level[index] + level[index + 1]).encode("ascii")))
-        level = nxt
-    return level[0]
+    nodes = [_rfc6962_leaf(leaf) for leaf in leaves]
+    return _rfc6962_mth(nodes).hex()
+
+
+def _rfc6962_leaf(leaf_hex: str) -> bytes:
+    return hashlib.sha256(b"\x00" + bytes.fromhex(leaf_hex)).digest()
+
+
+def _rfc6962_mth(nodes: list[bytes]) -> bytes:
+    count = len(nodes)
+    if count == 1:
+        return nodes[0]
+    split = 1 << ((count - 1).bit_length() - 1)
+    left = _rfc6962_mth(nodes[:split])
+    right = _rfc6962_mth(nodes[split:])
+    return hashlib.sha256(b"\x01" + left + right).digest()
 
 
 def canonicalize_python(source: str) -> bytes:
@@ -106,11 +118,19 @@ def canonicalize_file(rel: str, data: bytes) -> tuple[str, bytes]:
     return "text", _canonical_text_blocks(text, kind="text")
 
 
-def hash_file_leaf(rel: str, data: bytes) -> FileLeaf:
-    kind, canonical = canonicalize_file(rel, data)
+def hash_file_leaf(rel: str, data: bytes, *, kind: str | None = None) -> FileLeaf:
+    if kind is None:
+        kind, canonical = canonicalize_file(rel, data)
+    else:
+        canonical = data
     content = sha256_hex(canonical)
     leaf = sha256_hex(f"{rel}\0{kind}\0{content}".encode())
     return FileLeaf(path=rel, kind=kind, content_sha256=content, leaf_sha256=leaf)
+
+
+def hash_symlink_leaf(rel: str, target: str) -> FileLeaf:
+    payload = target.encode("utf-8", "surrogateescape")
+    return hash_file_leaf(rel, payload, kind="symlink")
 
 
 def build_merkle_tree(target: str | Path) -> MerkleTree:
@@ -119,8 +139,7 @@ def build_merkle_tree(target: str | Path) -> MerkleTree:
         raise MerkleError(f"path does not exist: {path}")
     leaves: list[FileLeaf] = []
     if path.is_symlink():
-        payload = os.readlink(path).encode("utf-8", "surrogateescape")
-        leaves.append(hash_file_leaf(path.name, b"symlink\0" + payload))
+        leaves.append(hash_symlink_leaf(path.name, os.readlink(path)))
     elif path.is_file():
         leaves.append(hash_file_leaf(path.name, path.read_bytes()))
     elif path.is_dir():
@@ -143,8 +162,7 @@ def _walk_directory(root: Path) -> list[FileLeaf]:
             child = current / filename
             rel = child.relative_to(root).as_posix()
             if child.is_symlink():
-                payload = os.readlink(child).encode("utf-8", "surrogateescape")
-                leaves.append(hash_file_leaf(rel, b"symlink\0" + payload))
+                leaves.append(hash_symlink_leaf(rel, os.readlink(child)))
                 continue
             try:
                 mode = child.lstat().st_mode

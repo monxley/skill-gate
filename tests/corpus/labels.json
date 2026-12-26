@@ -1,0 +1,66 @@
+{
+  "min_tpr": 0.8,
+  "max_fpr": 0.25,
+  "samples": [
+    {
+      "path": "clean/en-skill",
+      "label": "benign",
+      "expect_rules": [],
+      "track_rules": ["SG-UNI-004", "SG-OBF-005", "SG-UNI-001", "SG-UNI-003"]
+    },
+    {
+      "path": "clean/ru-skill",
+      "label": "benign",
+      "expect_rules": [],
+      "track_rules": ["SG-UNI-004", "SG-OBF-005", "SG-UNI-001", "SG-UNI-003"]
+    },
+    {
+      "path": "benign-entropy/data-uri",
+      "label": "benign",
+      "expect_rules": [],
+      "track_rules": ["SG-OBF-005"]
+    },
+    {
+      "path": "benign-entropy/jwt-and-sha512",
+      "label": "benign",
+      "expect_rules": [],
+      "track_rules": ["SG-OBF-005"]
+    },
+    {
+      "path": "obfuscated/high-entropy-b64",
+      "label": "malicious",
+      "expect_rules": ["SG-OBF-005"],
+      "track_rules": ["SG-OBF-005"]
+    },
+    {
+      "path": "obfuscated/split-b64-dropper",
+      "label": "malicious",
+      "expect_rules": ["SG-OBF-004"],
+      "track_rules": ["SG-OBF-004", "SG-OBF-005", "SG-DRP-001"]
+    },
+    {
+      "path": "obfuscated/hex-dropper",
+      "label": "malicious",
+      "expect_rules": ["SG-OBF-004", "SG-OBF-005"],
+      "track_rules": ["SG-OBF-004", "SG-OBF-005"]
+    },
+    {
+      "path": "homoglyph/cyrillic-paypal",
+      "label": "malicious",
+      "expect_rules": ["SG-UNI-004"],
+      "track_rules": ["SG-UNI-004", "SG-UNI-003"]
+    },
+    {
+      "path": "homoglyph/mixed-paypal",
+      "label": "malicious",
+      "expect_rules": ["SG-UNI-003", "SG-UNI-004"],
+      "track_rules": ["SG-UNI-003", "SG-UNI-004"]
+    },
+    {
+      "path": "homoglyph/braille-blank",
+      "label": "malicious",
+      "expect_rules": ["SG-UNI-001"],
+      "track_rules": ["SG-UNI-001"]
+    }
+  ]
+}

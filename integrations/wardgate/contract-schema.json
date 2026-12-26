@@ -48,7 +48,8 @@
     "findings": {
       "type": "array",
       "items": { "$ref": "#/$defs/finding" }
-    }
+    },
+    "metrics": { "$ref": "#/$defs/metrics" }
   },
   "$defs": {
     "finding": {
@@ -71,6 +72,18 @@
         "snippet": { "type": "string", "maxLength": 140 },
         "rationale": { "type": "string" },
         "remediation": { "type": "string" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entropy_norm", "kl_surprise", "risk", "labels", "metric_version"],
+      "properties": {
+        "entropy_norm": { "type": "number", "minimum": 0, "maximum": 1 },
+        "kl_surprise": { "type": "number", "minimum": 0 },
+        "risk": { "type": "number", "minimum": 0, "maximum": 1 },
+        "labels": { "type": "array", "items": { "type": "string" } },
+        "metric_version": { "type": "string", "minLength": 1 }
       }
     }
   }

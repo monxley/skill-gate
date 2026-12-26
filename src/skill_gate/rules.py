@@ -339,10 +339,12 @@ RULES: dict[str, Rule] = {
     ),
     "SG-SBX-002": _rule(
         "SG-SBX-002",
-        Severity.INFO,
-        "Runtime canary sandbox skipped",
-        "Linux unshare/bwrap isolation was unavailable, so runtime canaries did not run.",
-        "Re-run --sandbox on Linux with util-linux unshare or bubblewrap installed.",
+        Severity.HIGH,
+        "Runtime canary sandbox unavailable",
+        "bubblewrap isolation was unavailable, so --sandbox failed closed "
+        "instead of running untrusted code with incomplete isolation.",
+        "Install bubblewrap and re-run --sandbox, or pass --sandbox-unsafe "
+        "only in a trusted development environment.",
     ),
     "SG-PIN-002": _rule(
         "SG-PIN-002",

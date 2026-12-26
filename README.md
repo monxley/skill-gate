@@ -4,7 +4,7 @@
 
 Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflight toolkit for third-party AI agent skills.
 
-`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, and adds opt-in `--profile release`. Version 0.4.0 adds Canonical-AST Merkle pinning with signed `skill.lock.json` attestations, signature-free Unicode KL-divergence and entropy detectors, and an optional Linux `--sandbox` canary runtime.
+`skill-gate` inspects `SKILL.md` files, helper scripts, directories, and archives **without executing them**. Version 0.2.0 added anti-bypass and evasion hardening. Version 0.3.0 keeps the default skill profile strict, cuts false-positive BLOCKs on installer comments, skill-directory hints, and Russian Markdown, hardens the Python tokenizer against crashy payloads, and adds opt-in `--profile release`. Version 0.4.0 adds Canonical-AST Merkle pinning with signed `skill.lock.json` attestations, signature-free Unicode KL-divergence and entropy detectors, and an optional Linux `--sandbox` canary runtime. Version 0.5.0 fail-closes lockfile signatures, pins Ed25519 trust anchors, switches Merkle trees to RFC 6962, hardens the bubblewrap sandbox, and publishes labeled TPR/FPR detector metrics.
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
@@ -93,7 +93,7 @@ Copy or install [`skill/`](skill/) into the agent skill path. The skill tells th
 ## GitHub Action
 
 ```yaml
-- uses: monxley/skill-gate@v0.4.0
+- uses: monxley/skill-gate@v0.5.0
   with:
     path: skills/
     fail-on: block
@@ -120,7 +120,7 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 `--wardgate-preflight` emits `allow_install`, `block_reasons`, `warn_reasons`, and the starter policy in one JSON object.
 
-The `skill-gate/v1` required fields are unchanged in 0.4.0.
+The `skill-gate/v1` required fields are unchanged in 0.5.0. Scan JSON may include an optional `metrics` object (`entropy_norm`, `kl_surprise`, `risk`, `labels`, `metric_version`).
 
 ## Lockfile attestation
 
@@ -128,25 +128,38 @@ The `skill-gate/v1` required fields are unchanged in 0.4.0.
 
 - Python files are parsed to AST and hashed without comments, blank lines, or source locations.
 - `SKILL.md` / Markdown / shell / JSON are newline-normalized and hashed as structural blocks (JSON is key-sorted).
-- Leaves are sorted by path and folded into a deterministic Merkle tree.
+- Leaves are sorted by path and folded with RFC 6962 Merkle hashing (`0x00` leaves, `0x01` nodes, largest power-of-two split). Symlinks are tagged `symlink` and never share a leaf type with regular or binary files.
+- Signed statements are canonicalized with RFC 8785 JCS.
 
 The predicate records `ast_merkle_root`, `declared_capabilities`, `taint_verdict`, and `scanner_version`. If `SKILL_GATE_HMAC_KEY` / `SKILL_GATE_ED25519_KEY` (or the matching `*_FILE` / `--hmac-key-file` / `--ed25519-key-file`) is set, the statement is signed with HMAC-SHA256 or Ed25519 using only the stdlib.
 
-`skill-gate verify` recomputes the Merkle root, capabilities, and taint verdict. An injected instruction, a new network/FS call, or a broken signature fails verification before an agent loads the skill. Comment-only or whitespace-only Python edits keep the same AST root.
+`skill-gate verify` recomputes the Merkle root, capabilities, taint verdict, in-toto subject digest, and file leaves. An injected instruction, a new network/FS call, or a broken signature fails verification before an agent loads the skill. Comment-only or whitespace-only Python edits keep the same AST root. When a verification key or `--require-signature` is configured, a missing signature fails closed. Ed25519 verification requires a pinned public key (`--ed25519-key-file` or `--ed25519-public-key-file`); an attacker-embedded `public_key` is not a trust anchor.
 
 ## Statistical zero-day detectors
 
 Independently of fixed regex dictionaries, the scanner:
 
-- Computes KL-divergence of each file or Markdown section's Unicode-block histogram to catch hidden zero-width characters, BiDi overrides, and mixed-script homoglyphs (`SG-UNI-004`).
-- Runs sliding-window Shannon entropy over encoded runs to catch packed droppers (`SG-OBF-005`).
+- Computes KL-divergence of each file or Markdown section's Unicode-block histogram after NFKC normalization, including windowed checks, to catch hidden zero-width characters, BiDi overrides, mixed-script homoglyphs, and full-script lookalikes such as `раураӏ` (`SG-UNI-004`).
+- Runs sliding-window Shannon entropy over encoded runs, including folded concatenated string literals, hex, and Base32, to catch packed droppers (`SG-OBF-005`). Benign `data:image/...;base64,` URIs, JWTs, and `sha512-...` integrity strings are excluded.
 - Flags `input_context -> external_sink` flows in skill prose and helper code (`SG-EXF-003`).
 
 Clean English and Russian skills stay in the PASS/WARN band; the detectors are tuned to ignore bilingual regex ranges, `ЮKassa`, and `КвN`.
 
+Labeled corpus (`tests/corpus`) measured on this tree:
+
+| Rule | TPR | FPR |
+| --- | --- | --- |
+| `SG-UNI-001` | 1.00 | 0.00 |
+| `SG-UNI-003` | 1.00 | 0.00 |
+| `SG-UNI-004` | 1.00 | 0.00 |
+| `SG-OBF-004` | 1.00 | 0.00 |
+| `SG-OBF-005` | 1.00 | 0.00 |
+
+These figures are for the published synthetic corpus only. Statistical detectors can still miss short payloads, custom encodings, and novel homoglyphs, and they can still fire on unusual but honest high-entropy text.
+
 ## Optional runtime canary sandbox
 
-Default `scan` still never executes candidate code. `--sandbox` is Linux-only and opt-in. When `bwrap` or `unshare -r -n` is available, skill scripts run in a temporary HOME/root with planted `~/.ssh/id_ed25519` and `.env` canaries. A read or leak of either canary is `SG-SBX-001`. If isolation is unavailable, the scanner reports `SG-SBX-002` and continues.
+Default `scan` still never executes candidate code. `--sandbox` is Linux-only and opt-in. Skill scripts run under bubblewrap with a minimal read-only runtime, dropped capabilities, resource limits, and planted `~/.ssh/id_ed25519` and `.env` canaries. A read or leak of either canary, including Base64/hex/URL encodings, is `SG-SBX-001`. If `bwrap` is unavailable, the scan fail-closes with `SG-SBX-002` unless `--sandbox-unsafe` is passed.
 
 ## Bundling inside another skill
 
@@ -176,11 +189,11 @@ ruff check
 mypy src
 ```
 
-The v0.4.0 suite on this tree is **134 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
+The v0.5.0 suite on this tree is **172 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
 
 ## Real-World Usage Examples
 
-Captured with skill-gate 0.4.0 on small synthetic skills. Bundle hashes depend on file contents.
+Captured with skill-gate 0.5.0 on small synthetic skills. Bundle hashes depend on file contents.
 
 ### 1. Scan a skill folder before installing it
 
@@ -202,6 +215,7 @@ Read the Markdown files in ./notes and write a short summary to ./notes/summary.
 ```python
 from pathlib import Path
 
+
 def summarize(folder="notes"):
     files = sorted(Path(folder).glob("*.md"))
     return "\n".join(f"- {p.stem}" for p in files)
@@ -213,9 +227,9 @@ skill-gate scan .
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: 27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d
+bundle_sha256: 0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe
 verdict: PASS
 files_scanned: 2
 findings: none
@@ -225,17 +239,24 @@ findings: none
 
 ```json
 {
-  "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
-  "bytes_scanned": 327,
+  "bundle_sha256": "0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe",
+  "bytes_scanned": 328,
   "exit_code": 0,
   "files_scanned": 2,
   "findings": [],
+  "metrics": {
+    "entropy_norm": 0.0,
+    "kl_surprise": 0.0,
+    "labels": [],
+    "metric_version": "skill-gate-metrics/v1",
+    "risk": 0.0
+  },
   "schema": "skill-gate/v1",
   "summary": {"critical": 0, "high": 0, "info": 0, "low": 0, "medium": 0},
   "target": ".",
   "tool": "skill-gate",
   "verdict": "PASS",
-  "version": "0.4.0"
+  "version": "0.5.0"
 }
 ```
 
@@ -244,12 +265,12 @@ findings: none
 ```sh
 skill-gate lock . --out skill.lock.json
 # wrote skill.lock.json
-# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# ast_merkle_root: e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252
 # taint_verdict: PASS
 # declared_capabilities: python:filesystem
 
 skill-gate verify . --lock skill.lock.json
-# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# ast_merkle_root: e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252
 # verify: PASS (ok)
 ```
 
@@ -259,19 +280,19 @@ The lock is an in-toto-style statement; the subject digest is the Canonical-AST 
 {
   "_type": "https://in-toto.io/Statement/v1",
   "predicate": {
-    "ast_merkle_root": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324",
-    "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+    "ast_merkle_root": "e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252",
+    "bundle_sha256": "0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe",
     "declared_capabilities": ["python:filesystem"],
     "files": [
       {"content_sha256": "3bc46997…", "kind": "markdown", "leaf_sha256": "18488d02…", "path": "SKILL.md"},
-      {"content_sha256": "2f280d07…", "kind": "python-ast", "leaf_sha256": "e611fe9c…", "path": "summarize.py"}
+      {"content_sha256": "d6b06727…", "kind": "python-ast", "leaf_sha256": "b53b3abc…", "path": "summarize.py"}
     ],
-    "scanner_version": "0.4.0",
+    "scanner_version": "0.5.0",
     "schema": "skill-gate-lock/v1",
     "taint_verdict": "PASS"
   },
   "predicateType": "https://skill-gate.dev/attestation/skill-lock/v1",
-  "subject": [{"digest": {"sha256": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324"}, "name": ""}]
+  "subject": [{"digest": {"sha256": "e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252"}, "name": "<SKILL_NAME>"}]
 }
 ```
 
@@ -290,36 +311,36 @@ skill-gate scan .
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: 747a10312242dd47891d91fa842d0b6e9958df8d55b622080708c5db39392feb
+bundle_sha256: 3250feb2a5039dffc9208e9fae4e7345246f19e9ca0483f1120a6691078c7fd8
 verdict: BLOCK
 files_scanned: 3
 findings: 1
-  [HIGH] SG-AST-002 summarize.py:9: Dangerous process launch or shell invocation
+  [HIGH] SG-AST-002 summarize.py:10: Dangerous process launch or shell invocation
     snippet: os.system("id")
 ```
 
-Sign the lock when you need to detect edits to the lock itself: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, and pass the same file to `verify`. The seed is 32 raw bytes or hex and is never printed.
+Sign the lock when you need to detect edits to the lock itself: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, and pass the same file or `--ed25519-public-key-file <YOUR_PUBLIC_KEY_FILE>` to `verify`. The seed is 32 raw bytes or hex and is never printed.
 
 ### 3. Opt-in canary sandbox
 
-Default `scan` never executes the skill. `--sandbox` is Linux-only and runs the skill's scripts inside `bwrap` or `unshare -r -n` with planted `~/.ssh/id_ed25519` and `.env` canaries:
+Default `scan` never executes the skill. `--sandbox` is Linux-only and runs the skill's scripts inside bubblewrap with planted `~/.ssh/id_ed25519` and `.env` canaries:
 
 ```sh
 skill-gate scan ./notes-helper --sandbox
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: ac05228b4cd59378b6fcb8043de3b6c9f70c399f471d88f1aec432c00aa9edd3
+bundle_sha256: 0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe
 verdict: PASS
 files_scanned: 2
 findings: none
 ```
 
-A script that reads or leaks either canary adds `SG-SBX-001`. If isolation is unavailable, the scan reports `SG-SBX-002` and continues with the static verdict.
+A script that reads or leaks either canary adds `SG-SBX-001`. If bubblewrap is unavailable, the scan reports `SG-SBX-002` and fail-closes.
 
 
 ## License

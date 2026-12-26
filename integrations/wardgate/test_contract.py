@@ -62,5 +62,11 @@ def _validate(instance: Any, schema: dict[str, Any], root: dict[str, Any]) -> No
         assert isinstance(instance, int) and not isinstance(instance, bool)
         if "minimum" in schema:
             assert instance >= schema["minimum"]
+    elif expected_type == "number":
+        assert isinstance(instance, (int, float)) and not isinstance(instance, bool)
+        if "minimum" in schema:
+            assert instance >= schema["minimum"]
+        if "maximum" in schema:
+            assert instance <= schema["maximum"]
     elif expected_type == "boolean":
         assert isinstance(instance, bool)

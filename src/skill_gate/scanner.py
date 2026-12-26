@@ -21,7 +21,7 @@ from pathlib import Path
 from skill_gate import __version__
 from skill_gate.ast_checks import analyze_python_detailed
 from skill_gate.comments import mask_comments
-from skill_gate.models import Finding, ScanResult, compute_verdict
+from skill_gate.models import Finding, ScanResult, Verdict, compute_verdict
 from skill_gate.normalize import (
     decode_candidates,
     deobfuscate,
@@ -271,6 +271,7 @@ def scan_path(
     profile: str = PROFILE_SKILL,
     verify_pin: str | None = None,
     sandbox: bool = False,
+    sandbox_unsafe: bool = False,
 ) -> ScanResult:
     path = Path(target)
     if not path.exists():
@@ -352,7 +353,7 @@ def scan_path(
     findings.extend(_cross_file_exfil(state))
 
     if sandbox:
-        report = run_canary_sandbox(path)
+        report = run_canary_sandbox(path, allow_unsafe=sandbox_unsafe)
         findings.extend(report.findings)
 
     pin_verified: bool | None = None
@@ -370,15 +371,17 @@ def scan_path(
             )
 
     findings = _dedupe(findings)
+    verdict = compute_verdict(findings)
     return ScanResult(
         target=str(path),
-        verdict=compute_verdict(findings),
+        verdict=verdict,
         findings=findings,
         bundle_sha256=digest,
         files_scanned=files_scanned,
         bytes_scanned=bytes_scanned,
         tool_version=__version__,
         pin_verified=pin_verified,
+        metrics=_metrics_for(findings, verdict),
     )
 
 
@@ -877,6 +880,8 @@ def _scan_file_bytes(
             findings.extend(_scan_dropper(display_path, view, prose=True))
             findings.extend(_scan_injection(display_path, view))
             findings.extend(_scan_reverse_shell(display_path, view))
+        if executable:
+            findings.extend(_scan_injection(display_path, view))
 
     findings.extend(_scan_decoded_payloads(display_path, text, rel=rel))
 
@@ -938,11 +943,16 @@ def _scan_decoded_payloads(path: str, text: str, *, rel: str) -> list[Finding]:
             code_view = mask_comments(view, rel, script_hint=decoded)
             if (
                 _DROPPER_PIPE.search(code_view)
+                or _DROPPER_PIPE.search(view)
                 or _SHELL_OBF.search(code_view)
+                or _SHELL_OBF.search(view)
                 or _REVERSE_SHELL.search(code_view)
+                or _REVERSE_SHELL.search(view)
                 or _INJECTION.search(view)
                 or _PERSISTENCE.search(code_view)
+                or _PERSISTENCE.search(view)
                 or (_has_actionable_steal_path(code_view) and _READISH.search(code_view))
+                or (_has_actionable_steal_path(view) and _READISH.search(view))
             ):
                 hit = True
                 break
@@ -1608,6 +1618,25 @@ def _finding(rule_id: str, path: str, line: int | None, snippet: str) -> Finding
         rationale=rule.rationale,
         remediation=rule.remediation,
     )
+
+
+def _metrics_for(findings: list[Finding], verdict: Verdict) -> dict[str, object]:
+    labels = sorted({item.rule_id for item in findings})
+    entropy_hits = sum(1 for item in findings if item.rule_id in {"SG-OBF-002", "SG-OBF-005"})
+    kl_hits = sum(1 for item in findings if item.rule_id == "SG-UNI-004")
+    if verdict is Verdict.BLOCK:
+        risk = 1.0
+    elif verdict is Verdict.WARN:
+        risk = 0.5
+    else:
+        risk = 0.0
+    return {
+        "metric_version": "skill-gate-metrics/v1",
+        "entropy_norm": min(1.0, entropy_hits / 3.0) if entropy_hits else 0.0,
+        "kl_surprise": min(1.0, float(kl_hits)),
+        "risk": risk,
+        "labels": labels,
+    }
 
 
 def _dedupe(findings: Iterable[Finding]) -> list[Finding]:

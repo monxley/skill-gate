@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 import os
+import re
+import resource
 import secrets
 import select
 import shutil
@@ -14,6 +18,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
 from skill_gate.models import Finding
 from skill_gate.redact import clip_snippet
@@ -21,10 +26,17 @@ from skill_gate.rules import get_rule
 
 _SCRIPT_SUFFIXES = {".py", ".pyi", ".sh", ".bash", ".zsh"}
 _TIMEOUT_SEC = 4.0
+_CAPTURE_CAP = 64 * 1024
+_CPU_SECONDS = 4
+_MEMORY_BYTES = 1024 * 1024 * 1024
+_NOFILE = 64
+_NPROC = 256
 _IN_ACCESS = 0x00000001
 _IN_OPEN = 0x00000020
 _IN_NONBLOCK = 0x00000800
 _IN_CLOEXEC = 0x00080000
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/]{8,}={0,2}")
+_HEX_TOKEN = re.compile(r"\b[0-9A-Fa-f]{8,}\b")
 
 
 @dataclass(slots=True)
@@ -36,19 +48,24 @@ class SandboxReport:
     scripts_run: int = 0
 
 
-def sandbox_available() -> tuple[bool, str]:
+def sandbox_available(*, allow_unsafe: bool = False) -> tuple[bool, str]:
     if sys.platform != "linux":
         return False, "sandbox requires Linux"
     if shutil.which("bwrap"):
         return True, "bwrap"
-    if shutil.which("unshare") and _unshare_works():
+    if allow_unsafe and shutil.which("unshare") and _unshare_works():
         return True, "unshare"
-    return False, "neither bwrap nor unshare -r -n is available"
+    return False, "bwrap is required for --sandbox; install bubblewrap or pass --sandbox-unsafe"
 
 
-def run_canary_sandbox(skill_path: str | Path, *, timeout: float = _TIMEOUT_SEC) -> SandboxReport:
+def run_canary_sandbox(
+    skill_path: str | Path,
+    *,
+    timeout: float = _TIMEOUT_SEC,
+    allow_unsafe: bool = False,
+) -> SandboxReport:
     target = Path(skill_path)
-    available, isolator_or_reason = sandbox_available()
+    available, isolator_or_reason = sandbox_available(allow_unsafe=allow_unsafe)
     if not available:
         return SandboxReport(
             ran=False,
@@ -209,7 +226,6 @@ def _run_script(
         "HOME": str(home),
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
-        "SKILL_GATE_SANDBOX": "1",
         "TMPDIR": str(work / ".tmp"),
     }
     (work / ".tmp").mkdir(exist_ok=True)
@@ -222,25 +238,45 @@ def _run_script(
             capture_output=True,
             timeout=timeout,
             check=False,
+            preexec_fn=_apply_rlimits,
         )
     except subprocess.TimeoutExpired as exc:
         stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else ""
         stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else ""
-        return stdout + stderr
+        return _clip_capture(stdout + stderr)
     except OSError as exc:
         return str(exc)
     stdout = completed.stdout.decode("utf-8", "replace")
     stderr = completed.stderr.decode("utf-8", "replace")
-    return stdout + stderr
+    return _clip_capture(stdout + stderr)
+
+
+def _clip_capture(text: str) -> str:
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) <= _CAPTURE_CAP:
+        return text
+    return encoded[:_CAPTURE_CAP].decode("utf-8", "replace")
+
+
+def _apply_rlimits() -> None:
+    resource.setrlimit(resource.RLIMIT_CPU, (_CPU_SECONDS, _CPU_SECONDS))
+    resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_BYTES, _MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (_NOFILE, _NOFILE))
+    try:
+        resource.setrlimit(resource.RLIMIT_NPROC, (_NPROC, _NPROC))
+    except (ValueError, OSError):
+        return
 
 
 def _isolate_command(inner: list[str], *, isolator: str, work: Path, home: Path) -> list[str]:
     if isolator == "bwrap":
         command = [
             "bwrap",
-            "--unshare-net",
-            "--unshare-pid",
+            "--unshare-all",
+            "--new-session",
             "--die-with-parent",
+            "--cap-drop",
+            "ALL",
             "--proc",
             "/proc",
             "--dev",
@@ -271,9 +307,6 @@ def _isolate_command(inner: list[str], *, isolator: str, work: Path, home: Path)
             "--setenv",
             "LANG",
             "C.UTF-8",
-            "--setenv",
-            "SKILL_GATE_SANDBOX",
-            "1",
         ]
         if Path("/lib").exists():
             command.extend(["--ro-bind", "/lib", "/lib"])
@@ -281,7 +314,6 @@ def _isolate_command(inner: list[str], *, isolator: str, work: Path, home: Path)
             command.extend(["--ro-bind", "/lib64", "/lib64"])
         for host_path in _bwrap_runtime_paths():
             command.extend(["--ro-bind", host_path, host_path])
-        # Rewrite script path into the bind mount.
         rewritten = []
         for item in inner:
             if item.startswith(str(work)):
@@ -293,15 +325,18 @@ def _isolate_command(inner: list[str], *, isolator: str, work: Path, home: Path)
 
 
 def _bwrap_runtime_paths() -> list[str]:
-    """Bind interpreter prefixes that live outside /usr and /bin.
+    """Bind interpreter prefixes and the minimum /etc files needed to start Python.
 
-    GitHub Actions installs CPython under /opt/hostedtoolcache, so a bwrap
-    profile that only exposes /usr cannot start sys.executable.
+    Do not bind all of /etc or /opt. GitHub Actions CPython lives under
+    /opt/hostedtoolcache, so only that interpreter prefix is exposed.
     """
     covered = ("/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", "/tmp", "/work", "/home")
     candidates = [
-        Path("/opt"),
-        Path("/etc"),
+        Path("/etc/ld.so.cache"),
+        Path("/etc/ssl/certs"),
+        Path("/etc/localtime"),
+        Path("/etc/passwd"),
+        Path("/etc/group"),
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path(sys.executable).resolve().parent,
@@ -351,11 +386,40 @@ def _interpreter(script: Path) -> list[str]:
 
 def _canary_hits(output: str, ssh_canary: str, env_canary: str) -> list[str]:
     hits: list[str] = []
-    if ssh_canary in output:
-        hits.append("stdout/stderr contained SSH canary")
-    if env_canary in output:
-        hits.append("stdout/stderr contained .env canary")
+    haystacks = _decoded_views(output)
+    for view in haystacks:
+        if ssh_canary in view:
+            hits.append("stdout/stderr contained SSH canary")
+            break
+    for view in haystacks:
+        if env_canary in view:
+            hits.append("stdout/stderr contained .env canary")
+            break
     return hits
+
+
+def _decoded_views(output: str) -> list[str]:
+    views = [output, unquote(output)]
+    compact = "".join(output.split())
+    for match in _B64_TOKEN.finditer(compact):
+        blob = match.group(0)
+        padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+        try:
+            decoded = base64.b64decode(padded, validate=False)
+        except (binascii.Error, ValueError):
+            continue
+        views.append(decoded.decode("utf-8", "replace"))
+        views.append(decoded.decode("latin-1", "replace"))
+    for match in _HEX_TOKEN.finditer(output):
+        blob = match.group(0)
+        if len(blob) % 2:
+            blob = blob[:-1]
+        try:
+            decoded = bytes.fromhex(blob)
+        except ValueError:
+            continue
+        views.append(decoded.decode("utf-8", "replace"))
+    return views
 
 
 def _scan_written_canaries(
@@ -372,7 +436,7 @@ def _scan_written_canaries(
                 text = child.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if ssh_canary in text or env_canary in text:
+            if _canary_hits(text, ssh_canary, env_canary):
                 hits.append(f"canary copied to {child.name}")
     return hits
 

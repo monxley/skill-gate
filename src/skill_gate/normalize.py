@@ -22,7 +22,15 @@ _ZERO_WIDTH = {
 }
 _BIDI = {chr(cp) for cp in list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A))}
 _VARIATION = {chr(cp) for cp in range(0xFE00, 0xFE10)} | {chr(cp) for cp in range(0xE0100, 0xE01F0)}
-_FILLERS = {"\u034f", "\u115f", "\u1160", "\u180e", "\u3164", "\uffa0"}
+_FILLERS = {
+    "\u034f",
+    "\u115f",
+    "\u1160",
+    "\u180e",
+    "\u2800",
+    "\u3164",
+    "\uffa0",
+}
 _TAGS = {chr(cp) for cp in range(0xE0000, 0xE0080)}
 INVISIBLE_CHARS = _ZERO_WIDTH | _BIDI | _VARIATION | _FILLERS | _TAGS
 
@@ -37,6 +45,7 @@ _CONFUSABLES = str.maketrans(
         "х": "x",
         "і": "i",
         "ї": "i",
+        "ӏ": "l",
         "ј": "j",
         "ѕ": "s",
         "ԁ": "d",
@@ -144,6 +153,8 @@ _URL_ENC = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
 _URL_ANY = re.compile(r"%[0-9A-Fa-f]{2}")
 _UNI_ESC = re.compile(r"\\u[0-9A-Fa-f]{4}")
 _HEX_RUN = re.compile(r"\b[0-9A-Fa-f]{32,}\b")
+_CONCAT_STRINGS = re.compile(r"""(['"])([^'"\\\n]{1,80})\1(?:\s*\+\s*(['"])([^'"\\\n]{1,80})\3)+""")
+_B32 = re.compile(r"\b[A-Z2-7]{32,}={0,6}\b")
 
 
 def is_invisible(char: str) -> bool:
@@ -257,9 +268,46 @@ def deobfuscate(text: str) -> str:
     return view
 
 
+def fold_concatenated_strings(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        parts = re.findall(r"""(['"])([^'"\\]*)\1""", match.group(0))
+        return "'" + "".join(part[1] for part in parts) + "'"
+
+    previous = None
+    view = text
+    while previous != view:
+        previous = view
+        view = _CONCAT_STRINGS.sub(_replace, view)
+    return view
+
+
 def decode_candidates(text: str, *, depth: int = 0) -> list[tuple[str, bytes]]:
     if depth >= MAX_DECODE_DEPTH:
         return []
+    found: list[tuple[str, bytes]] = []
+    folded = fold_concatenated_strings(text)
+    sources = [text] if folded == text else [text, folded]
+    for source in sources:
+        found.extend(_decode_source(source))
+        if len(found) >= MAX_DECODE_CANDIDATES:
+            break
+    nested: list[tuple[str, bytes]] = []
+    seen: set[bytes] = set()
+    for kind, payload in found:
+        if payload in seen:
+            continue
+        seen.add(payload)
+        nested.append((kind, payload))
+        inner = _as_text(payload)
+        if inner:
+            for child_kind, child in decode_candidates(inner, depth=depth + 1):
+                nested.append((f"{kind}+{child_kind}", child))
+        if len(nested) >= MAX_DECODE_CANDIDATES:
+            break
+    return nested[:MAX_DECODE_CANDIDATES]
+
+
+def _decode_source(text: str) -> list[tuple[str, bytes]]:
     found: list[tuple[str, bytes]] = []
     for blob in _limited(_B64.findall(text)):
         decoded = _b64(blob)
@@ -278,6 +326,15 @@ def decode_candidates(text: str, *, depth: int = 0) -> list[tuple[str, bytes]]:
             decoded = _fromhex(match.group(0))
             if decoded is not None:
                 found.append(("xxd", decoded))
+    else:
+        for match in _HEX_RUN.finditer(text):
+            decoded = _fromhex(match.group(0))
+            if decoded is not None and _mostly_text(decoded):
+                found.append(("hex", decoded))
+    for match in _B32.finditer(text):
+        decoded = _b32(match.group(0))
+        if decoded is not None:
+            found.append(("base32", decoded))
     if len(_URL_ANY.findall(text)) >= 3:
         decoded = _url(text)
         if decoded is not None:
@@ -291,16 +348,7 @@ def decode_candidates(text: str, *, depth: int = 0) -> list[tuple[str, bytes]]:
         decoded = _unicode_escapes(text)
         if decoded is not None:
             found.append(("unicode-escape", decoded))
-    nested: list[tuple[str, bytes]] = []
-    for kind, payload in found:
-        nested.append((kind, payload))
-        inner = _as_text(payload)
-        if inner:
-            for child_kind, child in decode_candidates(inner, depth=depth + 1):
-                nested.append((f"{kind}+{child_kind}", child))
-        if len(nested) >= MAX_DECODE_CANDIDATES:
-            break
-    return nested[:MAX_DECODE_CANDIDATES]
+    return found
 
 
 def _regex_char_class_spans(text: str) -> list[tuple[int, int]]:
@@ -441,6 +489,24 @@ def _decode_ansi_c(body: str) -> str:
         out.append(mapping.get(nxt, nxt))
         index += 2
     return "".join(out)
+
+
+def _mostly_text(data: bytes) -> bool:
+    if not data:
+        return False
+    printable = sum(32 <= byte < 127 or byte in {9, 10, 13} for byte in data)
+    return printable / len(data) >= 0.85
+
+
+def _b32(blob: str) -> bytes | None:
+    padded = blob + ("=" * ((8 - len(blob) % 8) % 8))
+    try:
+        decoded = base64.b32decode(padded, casefold=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not decoded or len(decoded) > MAX_DECODE_BYTES:
+        return None
+    return decoded
 
 
 def _b64(blob: str) -> bytes | None:
