@@ -12,6 +12,8 @@ from pathlib import Path
 from skill_gate.models import Finding
 from skill_gate.normalize import (
     confusable_spoofs_latin,
+    fold_concatenated_strings,
+    fold_confusables,
     is_legitimate_emoji_vs16,
     mask_regex_script_range_junctions,
 )
@@ -44,9 +46,17 @@ _WINDOW = 96
 _STEP = 24
 _PROSE_ENTROPY = 5.05
 _CODE_ENTROPY = 5.20
-_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/=_\-]{80,}")
+_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/=_\-]{48,}")
+_HEX_RUN = re.compile(r"\b[0-9A-Fa-f]{48,}\b")
+_B32_RUN = re.compile(r"\b[A-Z2-7]{32,}={0,6}\b")
+_DATA_URI = re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+")
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_SHA_INTEGRITY = re.compile(r"(?i)\bsha(?:256|384|512)-[A-Za-z0-9+/=]{20,}")
+_SHA_HEX = re.compile(r"(?i)\b(?:sha256|sha384|sha512)[:= ]+[0-9a-f]{64,128}\b")
 _KL_THRESHOLD = 1.35
 _EPS = 1e-12
+_WINDOW_CHARS = 80
+_WINDOW_STEP = 40
 
 _REF_ENGLISH = {
     "basic_latin": 0.90,
@@ -150,12 +160,17 @@ def shannon_chars(text: str) -> float:
 
 def _scan_kl_sections(path: str, text: str, *, rel: str, markdownish: bool) -> list[Finding]:
     findings: list[Finding] = []
-    for label, section, kind in _sections(text, rel=rel, markdownish=markdownish):
+    normalized = unicodedata.normalize("NFKC", text)
+    for label, section, kind in _sections(normalized, rel=rel, markdownish=markdownish):
         if len(section) < 24:
             continue
         finding = _section_anomaly(path, section, label=label, kind=kind, markdownish=markdownish)
         if finding is not None:
             findings.append(finding)
+            break
+        windowed = _window_anomaly(path, section, label=label, kind=kind, markdownish=markdownish)
+        if windowed is not None:
+            findings.append(windowed)
             break
     return findings
 
@@ -169,6 +184,8 @@ def _section_anomaly(
     markdownish: bool,
 ) -> Finding | None:
     cleaned = _strip_allowed_vs16(section) if markdownish and kind == "prose" else section
+    if markdownish:
+        cleaned = _REGEX_RANGE.sub(" ", cleaned)
     dist = block_distribution(cleaned)
     format_mass = dist.get("format", 0.0) + dist.get("private", 0.0)
     if format_mass > 0.0:
@@ -186,16 +203,17 @@ def _section_anomaly(
             None,
             f"{label}: Latin-dominant homoglyph mix {mixed}",
         )
+    folded = _full_script_homoglyph_token(cleaned)
+    if folded is not None:
+        return _finding(
+            "SG-UNI-004",
+            path,
+            None,
+            f"{label}: full-script homoglyph {folded}",
+        )
     reference = _reference_for(cleaned, kind=kind)
     divergence = kl_divergence(dist, reference)
-    unexpected = dist.get("other", 0.0)
-    if kind == "code" and not _REGEX_RANGE.search(cleaned):
-        unexpected += (
-            dist.get("greek", 0.0)
-            + dist.get("cjk", 0.0)
-            + dist.get("arabic", 0.0)
-            + dist.get("hebrew", 0.0)
-        )
+    unexpected = _unexpected_mass(dist, reference, cleaned, kind=kind)
     if divergence >= _KL_THRESHOLD and unexpected >= 0.04:
         return _finding(
             "SG-UNI-004",
@@ -206,28 +224,131 @@ def _section_anomaly(
     return None
 
 
+def _window_anomaly(
+    path: str,
+    section: str,
+    *,
+    label: str,
+    kind: str,
+    markdownish: bool,
+) -> Finding | None:
+    if len(section) < _WINDOW_CHARS:
+        return None
+    for start in range(0, len(section) - _WINDOW_CHARS + 1, _WINDOW_STEP):
+        window = section[start : start + _WINDOW_CHARS]
+        finding = _section_anomaly(
+            path,
+            window,
+            label=f"{label}-window",
+            kind=kind,
+            markdownish=markdownish,
+        )
+        if finding is not None:
+            return finding
+    return None
+
+
+def _unexpected_mass(
+    dist: dict[str, float],
+    reference: dict[str, float],
+    text: str,
+    *,
+    kind: str,
+) -> float:
+    expected = set(reference) | {"punct", "mark", "basic_latin", "latin_1"}
+    if "cyrillic" in reference:
+        expected.add("cyrillic")
+    unexpected = 0.0
+    for key, mass in dist.items():
+        if key in expected:
+            continue
+        unexpected += mass
+    if kind == "code" and _REGEX_RANGE.search(text):
+        unexpected = min(unexpected, dist.get("other", 0.0) + dist.get("format", 0.0))
+    return unexpected
+
+
 def _scan_entropy(path: str, text: str, *, markdownish: bool, executable: bool) -> list[Finding]:
     threshold = _CODE_ENTROPY if executable and not markdownish else _PROSE_ENTROPY
-    for match in _ENCODED_RUN.finditer(text):
+    folded = fold_concatenated_strings(text)
+    views = [text] if folded == text else [text, folded]
+    for view in views:
+        masked = _mask_benign_entropy(view)
+        for match in _ENCODED_RUN.finditer(masked):
+            blob = match.group(0)
+            entropy = shannon_chars(blob)
+            if entropy >= threshold and _looks_packed(blob):
+                line = view.count("\n", 0, match.start()) + 1
+                return [_finding("SG-OBF-005", path, line, blob[:80])]
+        hex_finding = _scan_hex_blob(path, masked, threshold=threshold)
+        if hex_finding is not None:
+            return [hex_finding]
+        b32_finding = _scan_base32_blob(path, masked, threshold=threshold)
+        if b32_finding is not None:
+            return [b32_finding]
+        if len(masked) < _WINDOW:
+            continue
+        for start in range(0, len(masked) - _WINDOW + 1, _STEP):
+            window = masked[start : start + _WINDOW]
+            compact = "".join(window.split())
+            if len(compact) < 48:
+                continue
+            if not _ENCODED_ALPHABET.match(compact):
+                continue
+            entropy = shannon_chars(compact)
+            if entropy >= threshold and _looks_packed(compact):
+                line = masked.count("\n", 0, start) + 1
+                return [_finding("SG-OBF-005", path, line, compact[:80])]
+    return []
+
+
+def _mask_benign_entropy(text: str) -> str:
+    masked = _DATA_URI.sub(lambda match: " " * len(match.group(0)), text)
+    masked = _JWT.sub(lambda match: " " * len(match.group(0)), masked)
+    masked = _SHA_INTEGRITY.sub(lambda match: " " * len(match.group(0)), masked)
+    masked = _SHA_HEX.sub(lambda match: " " * len(match.group(0)), masked)
+    return masked
+
+
+def _scan_hex_blob(path: str, text: str, *, threshold: float) -> Finding | None:
+    for match in _HEX_RUN.finditer(text):
+        blob = match.group(0)
+        if len(blob) in {64, 96, 128} and blob.islower():
+            # Bare SHA-2 hex digests are common in lockfiles and docs.
+            continue
+        entropy = shannon_chars(blob.lower())
+        decoded = _safe_unhex(blob)
+        if decoded is None:
+            continue
+        decoded_text = decoded.decode("utf-8", "replace")
+        if entropy >= min(threshold, 3.3) or _looks_like_payload(decoded_text):
+            line = text.count("\n", 0, match.start()) + 1
+            return _finding("SG-OBF-005", path, line, blob[:80])
+    return None
+
+
+def _scan_base32_blob(path: str, text: str, *, threshold: float) -> Finding | None:
+    for match in _B32_RUN.finditer(text):
         blob = match.group(0)
         entropy = shannon_chars(blob)
-        if entropy >= threshold and _looks_packed(blob):
+        if entropy >= threshold - 0.4 or len(blob) >= 40:
             line = text.count("\n", 0, match.start()) + 1
-            return [_finding("SG-OBF-005", path, line, blob[:80])]
-    if len(text) < _WINDOW:
-        return []
-    for start in range(0, len(text) - _WINDOW + 1, _STEP):
-        window = text[start : start + _WINDOW]
-        compact = "".join(window.split())
-        if len(compact) < 72:
-            continue
-        if not _ENCODED_ALPHABET.match(compact):
-            continue
-        entropy = shannon_chars(compact)
-        if entropy >= threshold and _looks_packed(compact):
-            line = text.count("\n", 0, start) + 1
-            return [_finding("SG-OBF-005", path, line, compact[:80])]
-    return []
+            return _finding("SG-OBF-005", path, line, blob[:80])
+    return None
+
+
+def _safe_unhex(blob: str) -> bytes | None:
+    if len(blob) % 2:
+        blob = blob[:-1]
+    try:
+        return bytes.fromhex(blob)
+    except ValueError:
+        return None
+
+
+def _looks_like_payload(text: str) -> bool:
+    lowered = text.lower()
+    return any(token in lowered for token in ("curl", "wget", "bash", "| sh", "eval", "exec"))
 
 
 def _looks_packed(compact: str) -> bool:
@@ -341,6 +462,26 @@ def _reference_for(text: str, *, kind: str) -> dict[str, float]:
     if cyrillic / len(letters) >= 0.35:
         return dict(_REF_RUSSIAN)
     return dict(_REF_ENGLISH)
+
+
+def _full_script_homoglyph_token(text: str) -> str | None:
+    reference = _reference_for(text, kind="prose")
+    if "cyrillic" in reference:
+        return None
+    view = mask_regex_script_range_junctions(text)
+    for match in _WORD.finditer(view):
+        token = match.group(0)
+        if len(token) < 3:
+            continue
+        letters = [char for char in token if char.isalpha()]
+        if not letters:
+            continue
+        if not all("CYRILLIC" in unicodedata.name(char, "") for char in letters):
+            continue
+        folded = fold_confusables(token)
+        if folded != token and folded.isascii() and folded.isalpha():
+            return token
+    return None
 
 
 def _mixed_homoglyph_token(text: str) -> str | None:

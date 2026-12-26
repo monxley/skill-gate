@@ -89,9 +89,10 @@ class ScanResult:
     bundle_sha256: str = ""
     files_scanned: int = 0
     bytes_scanned: int = 0
-    tool_version: str = "0.4.0"
+    tool_version: str = "0.5.0"
     pin_verified: bool | None = None
     error: str | None = None
+    metrics: dict[str, Any] | None = None
 
     def sorted_findings(self) -> list[Finding]:
         return sorted(self.findings, key=lambda item: item.sort_key())
@@ -120,6 +121,8 @@ class ScanResult:
             payload["pin_verified"] = self.pin_verified
         if self.error is not None:
             payload["error"] = self.error
+        if self.metrics is not None:
+            payload["metrics"] = self.metrics
         return payload
 
     def to_json(self) -> str:
@@ -139,28 +142,16 @@ class ScanResult:
                     "defaultConfiguration": {"level": _sarif_level(finding.severity)},
                     "properties": {"severity": finding.severity.value},
                 }
-            result: dict[str, Any] = {
+            physical: dict[str, Any] = {"artifactLocation": {"uri": finding.path}}
+            region = _sarif_region(finding)
+            if region is not None:
+                physical["region"] = region
+            result = {
                 "ruleId": finding.rule_id,
                 "level": _sarif_level(finding.severity),
                 "message": {"text": finding.message},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": finding.path},
-                            **(
-                                {"region": {"startLine": finding.line}}
-                                if finding.line is not None
-                                else {}
-                            ),
-                        }
-                    }
-                ],
+                "locations": [{"physicalLocation": physical}],
             }
-            if finding.snippet:
-                result["locations"][0]["physicalLocation"]["region"] = {
-                    **result["locations"][0]["physicalLocation"].get("region", {}),
-                    "snippet": {"text": finding.snippet},
-                }
             results.append(result)
         return {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -198,6 +189,18 @@ class ScanResult:
 
     def to_sarif_json(self) -> str:
         return json.dumps(self.to_sarif(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+
+
+def _sarif_region(finding: Finding) -> dict[str, Any] | None:
+    if finding.line is None and not finding.snippet:
+        return None
+    start_line = finding.line if finding.line is not None and finding.line >= 1 else 1
+    region: dict[str, Any] = {"startLine": start_line, "startColumn": 1}
+    if finding.snippet:
+        region["snippet"] = {"text": finding.snippet}
+        region["endLine"] = start_line
+        region["endColumn"] = max(2, len(finding.snippet) + 1)
+    return region
 
 
 def _sarif_level(severity: Severity) -> str:

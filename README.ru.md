@@ -4,7 +4,7 @@
 
 Статический сканер без внешних зависимостей, защитный skill, GitHub Action и набор preflight-инструментов Wardgate для сторонних skills AI-агентов.
 
-`skill-gate` проверяет файлы `SKILL.md`, вспомогательные скрипты, каталоги и архивы **без их выполнения**. Версия 0.2.0 усилила защиту от обхода и уклонения. Версия 0.3.0 сохраняет строгий профиль skill по умолчанию, снижает число ложных BLOCK на комментариях установщика, подсказках о каталогах skills и русском Markdown, укрепляет токенизатор Python против полезных нагрузок, которые его роняли, добавляет опциональный `--profile release`. Версия 0.4.0 добавляет закрепление через Canonical-AST Merkle и подписанный `skill.lock.json`, статистические детекторы KL-дивергенции Unicode и энтропии без словаря сигнатур, а также опциональную Linux-песочницу `--sandbox` с канарейками.
+`skill-gate` проверяет файлы `SKILL.md`, вспомогательные скрипты, каталоги и архивы **без их выполнения**. Версия 0.2.0 усилила защиту от обхода и уклонения. Версия 0.3.0 сохраняет строгий профиль skill по умолчанию, снижает число ложных BLOCK на комментариях установщика, подсказках о каталогах skills и русском Markdown, укрепляет токенизатор Python против полезных нагрузок, которые его роняли, добавляет опциональный `--profile release`. Версия 0.4.0 добавляет закрепление через Canonical-AST Merkle и подписанный `skill.lock.json`, статистические детекторы KL-дивергенции Unicode и энтропии без словаря сигнатур, а также опциональную Linux-песочницу `--sandbox` с канарейками. Версия 0.5.0 закрывает проверку подписи lockfile при отсутствии signature, закрепляет доверенный ключ Ed25519, переводит Merkle на RFC 6962, усиливает песочницу bubblewrap и публикует размеченные метрики TPR/FPR.
 
 Сканер **не** гарантирует безопасность и не поймает каждую неизвестную полезную нагрузку. Статический анализ всё ещё можно обойти. Сочетайте сканирование с ручным ревью, закреплёнными SHA коммитов и песочницей вроде [Wardgate](https://github.com/monxley/wardgate).
 
@@ -93,7 +93,7 @@ PYTHONPATH=src python3 -m skill_gate scan ./candidate-skill
 ## GitHub Action
 
 ```yaml
-- uses: monxley/skill-gate@v0.4.0
+- uses: monxley/skill-gate@v0.5.0
   with:
     path: skills/
     fail-on: block
@@ -120,7 +120,7 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 `--wardgate-preflight` выдаёт `allow_install`, `block_reasons`, `warn_reasons` и стартовую политику в одном JSON-объекте.
 
-Обязательные поля `skill-gate/v1` в 0.4.0 не изменились.
+Обязательные поля `skill-gate/v1` в 0.5.0 не изменились. JSON сканирования может содержать необязательный объект `metrics` (`entropy_norm`, `kl_surprise`, `risk`, `labels`, `metric_version`).
 
 ## Аттестация lockfile
 
@@ -128,25 +128,38 @@ wardgate wrap --policy policy.yaml -- your-mcp-server
 
 - Python разбирается в AST и хешируется без комментариев, пустых строк и позиций в исходнике.
 - `SKILL.md` / Markdown / shell / JSON нормализуются по переводам строк и хешируются как структурные блоки (JSON сортируется по ключам).
-- Листья сортируются по пути и сворачиваются в детерминированное дерево Merkle.
+- Листья сортируются по пути и сворачиваются по RFC 6962 (`0x00` для листьев, `0x01` для узлов, разбиение по наибольшей степени двойки). Симлинки помечаются как `symlink` и не делят тип листа с обычными или бинарными файлами.
+- Подписанные statement канонизируются по RFC 8785 JCS.
 
 В предикате: `ast_merkle_root`, `declared_capabilities`, `taint_verdict`, `scanner_version`. Если задан `SKILL_GATE_HMAC_KEY` / `SKILL_GATE_ED25519_KEY` (или соответствующий `*_FILE` / `--hmac-key-file` / `--ed25519-key-file`), утверждение подписывается HMAC-SHA256 или Ed25519 только средствами stdlib.
 
-`skill-gate verify` заново считает корень Merkle, capabilities и taint verdict. Внедрённая инструкция, новый сетевой или файловый вызов либо сломанная подпись ломают проверку до загрузки skill агентом. Правки Python, которые меняют только комментарии или пробелы, сохраняют тот же AST-корень.
+`skill-gate verify` заново считает корень Merkle, capabilities, taint verdict, digest субъекта in-toto и листья файлов. Внедрённая инструкция, новый сетевой или файловый вызов либо сломанная подпись ломают проверку до загрузки skill агентом. Правки Python, которые меняют только комментарии или пробелы, сохраняют тот же AST-корень. Если задан ключ проверки или `--require-signature`, отсутствие подписи завершает проверку отказом. Для Ed25519 нужен закреплённый открытый ключ (`--ed25519-key-file` или `--ed25519-public-key-file`); вложенный в lockfile `public_key` не является якорем доверия.
 
 ## Статистические zero-day детекторы
 
 Независимо от словаря регулярных выражений сканер:
 
-- Считает KL-дивергенцию гистограммы Unicode-блоков по файлу или секции Markdown и ловит скрытые zero-width символы, BiDi override и mixed-script гомоглифы (`SG-UNI-004`).
-- Считает скользящую энтропию Шеннона по закодированным фрагментам и ловит упакованные дропперы (`SG-OBF-005`).
+- Считает KL-дивергенцию гистограммы Unicode-блоков по файлу или секции Markdown после NFKC, включая оконные проверки, и ловит скрытые zero-width символы, BiDi override, mixed-script гомоглифы и полноскриптовые двойники вроде `раураӏ` (`SG-UNI-004`).
+- Считает скользящую энтропию Шеннона по закодированным фрагментам, включая склеенные строковые литералы, hex и Base32, и ловит упакованные дропперы (`SG-OBF-005`). Безопасные `data:image/...;base64,`, JWT и строки целостности `sha512-...` исключаются.
 - Помечает потоки `input_context -> external_sink` в тексте skill и во вспомогательном коде (`SG-EXF-003`).
 
 Чистые английские и русские skills остаются в зоне PASS/WARN; детекторы не срабатывают на двуязычные диапазоны regex, `ЮKassa` и `КвN`.
 
+Размеченный корпус (`tests/corpus`) на этом дереве:
+
+| Правило | TPR | FPR |
+| --- | --- | --- |
+| `SG-UNI-001` | 1.00 | 0.00 |
+| `SG-UNI-003` | 1.00 | 0.00 |
+| `SG-UNI-004` | 1.00 | 0.00 |
+| `SG-OBF-004` | 1.00 | 0.00 |
+| `SG-OBF-005` | 1.00 | 0.00 |
+
+Эти цифры относятся только к опубликованному синтетическому корпусу. Статистические детекторы всё ещё могут пропустить короткие нагрузки, собственные кодировки и новые гомоглифы, а также сработать на необычном, но честном тексте с высокой энтропией.
+
 ## Опциональная runtime-песочница с канарейками
 
-Обычный `scan` по-прежнему не выполняет код кандидата. `--sandbox` доступен только на Linux и включается явно. Если есть `bwrap` или `unshare -r -n`, скрипты skill запускаются во временном HOME/root с подложенными канарейками `~/.ssh/id_ed25519` и `.env`. Чтение или утечка канарейки — `SG-SBX-001`. Если изоляция недоступна, сканер сообщает `SG-SBX-002` и продолжает работу.
+Обычный `scan` по-прежнему не выполняет код кандидата. `--sandbox` доступен только на Linux и включается явно. Скрипты skill запускаются в bubblewrap с минимальным read-only runtime, сброшенными capabilities, лимитами ресурсов и подложенными канарейками `~/.ssh/id_ed25519` и `.env`. Чтение или утечка канарейки, включая Base64/hex/URL, — `SG-SBX-001`. Если `bwrap` недоступен, скан завершается отказом с `SG-SBX-002`, пока не передан `--sandbox-unsafe`.
 
 ## Встраивание в другой skill
 
@@ -176,11 +189,11 @@ ruff check
 mypy src
 ```
 
-Набор v0.4.0 в этом дереве: **134 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
+Набор v0.5.0 в этом дереве: **172 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
 
 ## Реальные примеры использования
 
-Снято на skill-gate 0.4.0 на небольших синтетических скиллах. Хеши бандла зависят от содержимого файлов.
+Снято на skill-gate 0.5.0 на небольших синтетических скиллах. Хеши бандла зависят от содержимого файлов.
 
 ### 1. Просканировать папку скилла перед установкой
 
@@ -202,6 +215,7 @@ Read the Markdown files in ./notes and write a short summary to ./notes/summary.
 ```python
 from pathlib import Path
 
+
 def summarize(folder="notes"):
     files = sorted(Path(folder).glob("*.md"))
     return "\n".join(f"- {p.stem}" for p in files)
@@ -213,9 +227,9 @@ skill-gate scan .
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: 27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d
+bundle_sha256: 0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe
 verdict: PASS
 files_scanned: 2
 findings: none
@@ -225,17 +239,24 @@ findings: none
 
 ```json
 {
-  "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
-  "bytes_scanned": 327,
+  "bundle_sha256": "0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe",
+  "bytes_scanned": 328,
   "exit_code": 0,
   "files_scanned": 2,
   "findings": [],
+  "metrics": {
+    "entropy_norm": 0.0,
+    "kl_surprise": 0.0,
+    "labels": [],
+    "metric_version": "skill-gate-metrics/v1",
+    "risk": 0.0
+  },
   "schema": "skill-gate/v1",
   "summary": {"critical": 0, "high": 0, "info": 0, "low": 0, "medium": 0},
   "target": ".",
   "tool": "skill-gate",
   "verdict": "PASS",
-  "version": "0.4.0"
+  "version": "0.5.0"
 }
 ```
 
@@ -244,12 +265,12 @@ findings: none
 ```sh
 skill-gate lock . --out skill.lock.json
 # wrote skill.lock.json
-# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# ast_merkle_root: e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252
 # taint_verdict: PASS
 # declared_capabilities: python:filesystem
 
 skill-gate verify . --lock skill.lock.json
-# ast_merkle_root: e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324
+# ast_merkle_root: e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252
 # verify: PASS (ok)
 ```
 
@@ -259,19 +280,19 @@ Lock — это statement в стиле in-toto; digest субъекта — к�
 {
   "_type": "https://in-toto.io/Statement/v1",
   "predicate": {
-    "ast_merkle_root": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324",
-    "bundle_sha256": "27bad530f7e726c923fd20a6629d99edd8ee3032ea0d8d1359d3fa452ef1749d",
+    "ast_merkle_root": "e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252",
+    "bundle_sha256": "0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe",
     "declared_capabilities": ["python:filesystem"],
     "files": [
       {"content_sha256": "3bc46997…", "kind": "markdown", "leaf_sha256": "18488d02…", "path": "SKILL.md"},
-      {"content_sha256": "2f280d07…", "kind": "python-ast", "leaf_sha256": "e611fe9c…", "path": "summarize.py"}
+      {"content_sha256": "d6b06727…", "kind": "python-ast", "leaf_sha256": "b53b3abc…", "path": "summarize.py"}
     ],
-    "scanner_version": "0.4.0",
+    "scanner_version": "0.5.0",
     "schema": "skill-gate-lock/v1",
     "taint_verdict": "PASS"
   },
   "predicateType": "https://skill-gate.dev/attestation/skill-lock/v1",
-  "subject": [{"digest": {"sha256": "e558adad675293eb0d94618ad12ef760a34878fbc82e955966109f342f156324"}, "name": ""}]
+  "subject": [{"digest": {"sha256": "e03cda70cfbc18a60aff6ce09156d3a367c34e7de64e2b5091c1b9106311e252"}, "name": "<SKILL_NAME>"}]
 }
 ```
 
@@ -290,36 +311,36 @@ skill-gate scan .
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: 747a10312242dd47891d91fa842d0b6e9958df8d55b622080708c5db39392feb
+bundle_sha256: 3250feb2a5039dffc9208e9fae4e7345246f19e9ca0483f1120a6691078c7fd8
 verdict: BLOCK
 files_scanned: 3
 findings: 1
-  [HIGH] SG-AST-002 summarize.py:9: Dangerous process launch or shell invocation
+  [HIGH] SG-AST-002 summarize.py:10: Dangerous process launch or shell invocation
     snippet: os.system("id")
 ```
 
-Подпишите lock, если нужно замечать правки самого lock-файла: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, и передайте тот же файл в `verify`. Seed — 32 сырых байта или hex, он никогда не печатается.
+Подпишите lock, если нужно замечать правки самого lock-файла: `skill-gate lock . --ed25519-key-file <YOUR_SEED_FILE>`, и передайте тот же файл или `--ed25519-public-key-file <YOUR_PUBLIC_KEY_FILE>` в `verify`. Seed — 32 сырых байта или hex, он никогда не печатается.
 
 ### 3. Опциональная песочница с канарейками
 
-Обычный `scan` никогда не исполняет скилл. `--sandbox` работает только в Linux и запускает скрипты скилла внутри `bwrap` или `unshare -r -n` с подложенными канарейками `~/.ssh/id_ed25519` и `.env`:
+Обычный `scan` никогда не исполняет скилл. `--sandbox` работает только в Linux и запускает скрипты скилла внутри bubblewrap с подложенными канарейками `~/.ssh/id_ed25519` и `.env`:
 
 ```sh
 skill-gate scan ./notes-helper --sandbox
 ```
 
 ```text
-skill-gate 0.4.0
+skill-gate 0.5.0
 target: .
-bundle_sha256: ac05228b4cd59378b6fcb8043de3b6c9f70c399f471d88f1aec432c00aa9edd3
+bundle_sha256: 0971517e7a11dba28a3ad09ba6cf1f1852fa35ad2853d9ddf420790651b79ebe
 verdict: PASS
 files_scanned: 2
 findings: none
 ```
 
-Скрипт, который читает или выносит любую из канареек, добавляет `SG-SBX-001`. Если изоляция недоступна, скан сообщает `SG-SBX-002` и продолжает со статическим вердиктом.
+Скрипт, который читает или выносит любую из канареек, добавляет `SG-SBX-001`. Если bubblewrap недоступен, скан сообщает `SG-SBX-002` и завершается отказом.
 
 
 ## Лицензия

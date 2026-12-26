@@ -12,6 +12,8 @@ _I = pow(2, (_P - 1) // 4, _P)
 _BY = (4 * pow(5, _P - 2, _P)) % _P
 _BX = None  # filled after _xrecover is defined
 
+Point = tuple[int, int, int, int]
+
 
 def _sha512(data: bytes) -> bytes:
     return hashlib.sha512(data).digest()
@@ -32,13 +34,11 @@ def _xrecover(y: int) -> int:
 
 
 _BX = _xrecover(_BY)
-_B = (_BX % _P, _BY % _P, 1, (_BX * _BY) % _P)
-_IDENT = (0, 1, 1, 0)
+_B: Point = (_BX % _P, _BY % _P, 1, (_BX * _BY) % _P)
+_IDENT: Point = (0, 1, 1, 0)
 
 
-def _edwards_add(
-    p: tuple[int, int, int, int], q: tuple[int, int, int, int]
-) -> tuple[int, int, int, int]:
+def _edwards_add(p: Point, q: Point) -> Point:
     x1, y1, z1, t1 = p
     x2, y2, z2, t2 = q
     a = ((y1 - x1) * (y2 - x2)) % _P
@@ -52,19 +52,42 @@ def _edwards_add(
     return ((e * f) % _P, (g * h) % _P, (f * g) % _P, (e * h) % _P)
 
 
-def _scalarmult(point: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
-    result = _IDENT
-    current = point
-    value = scalar
-    while value > 0:
-        if value & 1:
-            result = _edwards_add(result, current)
-        current = _edwards_add(current, current)
-        value >>= 1
-    return result
+def _ct_select(swap: int, left: int, right: int) -> int:
+    mask = -swap
+    return left ^ ((left ^ right) & mask)
 
 
-def _encode_point(point: tuple[int, int, int, int]) -> bytes:
+def _cswap(swap: int, p: Point, q: Point) -> tuple[Point, Point]:
+    return (
+        (
+            _ct_select(swap, p[0], q[0]),
+            _ct_select(swap, p[1], q[1]),
+            _ct_select(swap, p[2], q[2]),
+            _ct_select(swap, p[3], q[3]),
+        ),
+        (
+            _ct_select(swap, q[0], p[0]),
+            _ct_select(swap, q[1], p[1]),
+            _ct_select(swap, q[2], p[2]),
+            _ct_select(swap, q[3], p[3]),
+        ),
+    )
+
+
+def _scalarmult(point: Point, scalar: int) -> Point:
+    """Montgomery ladder. Used for signing so secret bits do not branch."""
+    r0 = _IDENT
+    r1 = point
+    for index in range(255, -1, -1):
+        bit = (scalar >> index) & 1
+        r0, r1 = _cswap(bit, r0, r1)
+        r1 = _edwards_add(r0, r1)
+        r0 = _edwards_add(r0, r0)
+        r0, r1 = _cswap(bit, r0, r1)
+    return r0
+
+
+def _encode_point(point: Point) -> bytes:
     x, y, z, _t = point
     zi = pow(z, _P - 2, _P)
     x = (x * zi) % _P
@@ -73,20 +96,36 @@ def _encode_point(point: tuple[int, int, int, int]) -> bytes:
     return encoded.to_bytes(32, "little")
 
 
-def _decode_point(data: bytes) -> tuple[int, int, int, int] | None:
+def _is_small_order(point: Point) -> bool:
+    return _encode_point(_scalarmult(point, 8)) == _encode_point(_IDENT)
+
+
+def decode_point(data: bytes) -> Point | None:
+    """Decode a compressed Edwards point, rejecting non-canonical and small-order inputs."""
     if len(data) != 32:
         return None
     value = int.from_bytes(data, "little")
-    sign = value >> 255
+    sign_bit = value >> 255
     y = value & ((1 << 255) - 1)
     if y >= _P:
         return None
     x = _xrecover(y)
-    if x & 1 != sign:
+    if x == 0 and sign_bit == 1:
+        return None
+    if x & 1 != sign_bit:
         x = _P - x
     if (-x * x + y * y - 1 - _D * x * x * y * y) % _P != 0:
         return None
-    return (x, y, 1, (x * y) % _P)
+    point = (x, y, 1, (x * y) % _P)
+    if _encode_point(point) != data:
+        return None
+    if _is_small_order(point):
+        return None
+    return point
+
+
+def _decode_point(data: bytes) -> Point | None:
+    return decode_point(data)
 
 
 def _clamp_scalar(digest: bytes) -> int:
@@ -124,8 +163,8 @@ def verify(public: bytes, message: bytes, signature: bytes) -> bool:
     s = int.from_bytes(signature[32:], "little")
     if s >= _L:
         return False
-    point_a = _decode_point(public)
-    point_r = _decode_point(encoded_r)
+    point_a = decode_point(public)
+    point_r = decode_point(encoded_r)
     if point_a is None or point_r is None:
         return False
     challenge = _sha512_int(encoded_r + public + message) % _L
@@ -153,3 +192,22 @@ def parse_seed(raw: str | bytes) -> bytes:
     if len(seed) != 32:
         raise ValueError("Ed25519 key must be 32 raw bytes or 64 hex characters")
     return seed
+
+
+def parse_public_key(raw: str | bytes) -> bytes:
+    """Accept a 32-byte public key as raw bytes or hex."""
+    if isinstance(raw, bytes) and len(raw) == 32:
+        key = raw
+    else:
+        text = raw.decode("ascii", "strict").strip() if isinstance(raw, bytes) else raw.strip()
+        try:
+            key = bytes.fromhex(text)
+        except ValueError as exc:
+            raise ValueError(
+                "Ed25519 public key must be 32 raw bytes or 64 hex characters"
+            ) from exc
+    if len(key) != 32:
+        raise ValueError("Ed25519 public key must be 32 raw bytes or 64 hex characters")
+    if decode_point(key) is None:
+        raise ValueError("Ed25519 public key is not a canonical prime-order point")
+    return key
