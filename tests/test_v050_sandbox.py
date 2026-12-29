@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import base64
+import sys
 from pathlib import Path
 
 from skill_gate.cli import main
 from skill_gate.models import EXIT_BLOCK, EXIT_ERROR, EXIT_PASS
-from skill_gate.sandbox import _canary_hits, run_canary_sandbox, sandbox_available
+from skill_gate.sandbox import (
+    _bwrap_runtime_paths,
+    _canary_hits,
+    run_canary_sandbox,
+    sandbox_available,
+)
 from skill_gate.scanner import scan_path
 
 
@@ -113,3 +119,12 @@ def test_clean_helper_still_passes_under_bwrap(tmp_path: Path) -> None:
     assert report.findings == []
     code = main(["scan", str(root), "--sandbox"])
     assert code == EXIT_PASS
+
+
+def test_bwrap_binds_interpreter_prefix_outside_system_trees() -> None:
+    prefix = str(Path(sys.prefix).resolve())
+    system_trees = ("/usr", "/bin", "/lib", "/lib64")
+    if any(prefix == tree or prefix.startswith(tree + "/") for tree in system_trees):
+        return
+    bound = _bwrap_runtime_paths()
+    assert any(prefix == path or prefix.startswith(path + "/") for path in bound)

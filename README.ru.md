@@ -8,6 +8,15 @@
 
 Сканер **не** гарантирует безопасность и не поймает каждую неизвестную полезную нагрузку. Статический анализ всё ещё можно обойти. Сочетайте сканирование с ручным ревью, закреплёнными SHA коммитов и песочницей вроде [Wardgate](https://github.com/monxley/wardgate).
 
+## Установка
+
+```sh
+pipx install skill-gate
+pip install skill-gate
+```
+
+Нужен Python 3.11+. Из checkout исходников также можно выполнить `python3 -m pip install .`.
+
 ## Быстрый старт
 
 ```sh
@@ -189,7 +198,7 @@ ruff check
 mypy src
 ```
 
-Набор v0.5.0 в этом дереве: **172 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
+Набор v0.5.0 в этом дереве: **173 passed, 0 skipped**. `ruff check` и `mypy src` чистые.
 
 ## Реальные примеры использования
 

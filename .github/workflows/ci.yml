@@ -30,3 +30,8 @@ jobs:
         run: skill-gate scan skill/
       - name: SARIF smoke
         run: skill-gate scan skill/ --sarif > /tmp/skill-gate.sarif
+      - name: Build and check distributions
+        run: |
+          python3 -m pip install build twine
+          python3 -m build
+          python3 -m twine check dist/*

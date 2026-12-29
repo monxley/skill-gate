@@ -330,7 +330,9 @@ def _bwrap_runtime_paths() -> list[str]:
     Do not bind all of /etc or /opt. GitHub Actions CPython lives under
     /opt/hostedtoolcache, so only that interpreter prefix is exposed.
     """
-    covered = ("/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", "/tmp", "/work", "/home")
+    # /tmp and /home are not fully mounted. Interpreter prefixes under those
+    # trees (venvs, pipx) still need an explicit bind after the /tmp tmpfs.
+    covered = ("/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", "/work")
     candidates = [
         Path("/etc/ld.so.cache"),
         Path("/etc/ssl/certs"),
@@ -340,6 +342,7 @@ def _bwrap_runtime_paths() -> list[str]:
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path(sys.executable).resolve().parent,
+        Path(sys.executable).parent,
     ]
     bound: list[str] = []
     seen: set[str] = set()

@@ -8,6 +8,15 @@ Zero-dependency static scanner, guard skill, GitHub Action, and Wardgate preflig
 
 It does **not** guarantee safety and will not catch every unknown payload. Static analysis can still be bypassed. Combine a scan with manual review, pinned commit SHAs, and a sandbox such as [Wardgate](https://github.com/monxley/wardgate).
 
+## Install
+
+```sh
+pipx install skill-gate
+pip install skill-gate
+```
+
+Python 3.11+ is required. From a source checkout you can also run `python3 -m pip install .`.
+
 ## Quick start
 
 ```sh
@@ -189,7 +198,7 @@ ruff check
 mypy src
 ```
 
-The v0.5.0 suite on this tree is **172 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
+The v0.5.0 suite on this tree is **173 passed, 0 skipped**. `ruff check` and `mypy src` are clean.
 
 ## Real-World Usage Examples
 
