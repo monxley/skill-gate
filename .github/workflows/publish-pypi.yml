@@ -44,7 +44,7 @@ jobs:
               expected = tag[1:] if tag.startswith("v") else tag
               if version != expected:
                   raise SystemExit(f"pyproject.toml version {version!r} does not match tag {tag!r}")
-          print(f"publishing skill-gate {version}")
+          print(f"publishing monxley-skill-gate {version}")
           PY
       - name: Build sdist and wheel
         run: |
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/skill-gate
+      url: https://pypi.org/p/monxley-skill-gate
     permissions:
       contents: read
       id-token: write

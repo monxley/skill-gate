@@ -11,11 +11,11 @@ It does **not** guarantee safety and will not catch every unknown payload. Stati
 ## Install
 
 ```sh
-pipx install skill-gate
-pip install skill-gate
+pipx install monxley-skill-gate
+pip install monxley-skill-gate
 ```
 
-Python 3.11+ is required. From a source checkout you can also run `python3 -m pip install .`.
+The installed command is `skill-gate`. Python 3.11+ is required. From a source checkout you can also run `python3 -m pip install .`.
 
 ## Quick start
 

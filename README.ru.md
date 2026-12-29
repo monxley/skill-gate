@@ -11,11 +11,11 @@
 ## Установка
 
 ```sh
-pipx install skill-gate
-pip install skill-gate
+pipx install monxley-skill-gate
+pip install monxley-skill-gate
 ```
 
-Нужен Python 3.11+. Из checkout исходников также можно выполнить `python3 -m pip install .`.
+Команда после установки — `skill-gate`. Нужен Python 3.11+. Из checkout исходников также можно выполнить `python3 -m pip install .`.
 
 ## Быстрый старт
 
